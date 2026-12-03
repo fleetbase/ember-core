@@ -12,6 +12,8 @@ import {
     TAB_STATUSES,
     TRACKED_ROUTE_PREFIX,
     SCROLL_SELECTOR,
+    MAX_WORKSPACES,
+    serializeTabForServer,
     WorkspaceTab,
     Workspace,
     readWorkspace,
@@ -273,7 +275,8 @@ module('Unit | Service | workspace', function (hooks) {
         assert.strictEqual(MAX_TABS, 12);
         assert.strictEqual(CACHE_KEY, 'workspaces');
         assert.strictEqual(SYNC_DELAY, 800);
-        assert.strictEqual(DEFAULT_WORKSPACE_NAME, 'Default');
+        assert.strictEqual(DEFAULT_WORKSPACE_NAME, 'Workspace');
+        assert.strictEqual(MAX_WORKSPACES, 24);
         assert.deepEqual(TAB_STATUSES, ['live', 'warn']);
         assert.strictEqual(TRACKED_ROUTE_PREFIX, 'console');
         assert.strictEqual(SCROLL_SELECTOR, '[data-canvas-layer="content"]');
@@ -330,6 +333,30 @@ module('Unit | Service | workspace', function (hooks) {
                 scroll: { top: 0, left: 0 },
                 openedAt: 5,
             });
+        });
+
+        test('status accepts the server form, and tabs serialize for the server', function (assert) {
+            assert.strictEqual(new WorkspaceTab({ status: { tone: 'warn', text: 'Late' } }).status, 'warn');
+            assert.strictEqual(new WorkspaceTab({ status: { tone: 'nope' } }).status, null);
+
+            const tab = new WorkspaceTab({ id: 't', url: '/a', title: 'x'.repeat(300), status: 'live', openedAt: 9 });
+            const wire = serializeTabForServer(tab);
+            assert.deepEqual(wire.status, { tone: 'live' });
+            assert.strictEqual(wire.title.length, 255);
+            assert.notOk('openedAt' in wire);
+            assert.strictEqual(serializeTabForServer(new WorkspaceTab({ url: '/b' })).status, null);
+
+            const untitled = new WorkspaceTab({ url: '/c' });
+            untitled.savedTitle = null;
+            assert.strictEqual(serializeTabForServer(untitled).title, null);
+        });
+
+        test('tabs read without openedAt are ordered by position', function (assert) {
+            const ws = new Workspace({ tabs: [{ id: 'a' }, { id: 'b', openedAt: 50 }, { id: 'c' }] });
+            assert.deepEqual(
+                ws.tabs.map((tab) => tab.openedAt),
+                [1, 50, 3]
+            );
         });
 
         test('Workspace builds tabs and drops an unknown active tab', function (assert) {
@@ -935,7 +962,7 @@ module('Unit | Service | workspace', function (hooks) {
 
             service.switchWorkspace(ops.id);
             assert.strictEqual(this.router.currentURL, '/iam');
-            assert.deepEqual(switched, ['Dispatch', 'Default', 'Dispatch']);
+            assert.deepEqual(switched, ['Dispatch', 'Workspace', 'Dispatch']);
 
             assert.false(service.deleteWorkspace(main.id), 'the default cannot be deleted');
             assert.false(service.deleteWorkspace('nope'));
@@ -965,6 +992,15 @@ module('Unit | Service | workspace', function (hooks) {
                 this.fetch.of('delete').map(([, path]) => path),
                 ['workspaces/w1']
             );
+        });
+
+        test('a user holds at most MAX_WORKSPACES workspaces', async function (assert) {
+            const service = await this.boot();
+            for (let i = 1; i < MAX_WORKSPACES; i++) {
+                assert.ok(service.createWorkspace(`W${i}`));
+            }
+            assert.strictEqual(service.workspaces.length, MAX_WORKSPACES);
+            assert.strictEqual(service.createWorkspace('one too many'), null);
         });
 
         test('synced workspace changes reach the server in order', async function (assert) {
@@ -1009,6 +1045,24 @@ module('Unit | Service | workspace', function (hooks) {
             );
             assert.strictEqual(body.active_tab_id, service.activeTab.id);
             assert.false(this.cached().dirty);
+        });
+
+        test('tabs without a url are not sent, and their active id is cleared', async function (assert) {
+            const service = await this.boot();
+            await service.flush();
+            this.fetch.calls = [];
+
+            service.activeWorkspace.tabs = [...service.tabs, new WorkspaceTab({ id: 'nourl', status: 'warn' }, service)];
+            service.focusTab('nourl');
+            await service.flush();
+
+            const [, , body] = this.fetch.of('put')[0];
+            assert.deepEqual(
+                body.tabs.map((tab) => tab.url),
+                ['/fleet-ops']
+            );
+            assert.strictEqual(body.active_tab_id, null);
+            assert.strictEqual(body.tabs[0].status, null);
         });
 
         test('concurrent flushes share one sync', async function (assert) {

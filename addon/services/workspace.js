@@ -33,7 +33,7 @@ export const SYNC_DELAY = 800;
  *
  * @type {String}
  */
-export const DEFAULT_WORKSPACE_NAME = 'Default';
+export const DEFAULT_WORKSPACE_NAME = 'Workspace';
 
 /**
  * Tab statuses; anything else becomes null.
@@ -57,6 +57,13 @@ export const TRACKED_ROUTE_PREFIX = 'console';
  */
 export const SCROLL_SELECTOR = '[data-canvas-layer="content"]';
 
+/**
+ * Most workspaces one user holds (the server's limit).
+ *
+ * @type {Number}
+ */
+export const MAX_WORKSPACES = 24;
+
 const LOCAL_ID_PREFIX = 'local-';
 const SUBSTATE = /(^|[._-])(loading|error)$/;
 
@@ -69,8 +76,20 @@ function isLocalId(id) {
     return typeof id === 'string' && id.startsWith(LOCAL_ID_PREFIX);
 }
 
+/**
+ * Tab status from the client form ('live') or the server form ({ tone: 'live' }).
+ */
 function normalizeStatus(status) {
-    return TAB_STATUSES.includes(status) ? status : null;
+    const tone = status && typeof status === 'object' ? status.tone : status;
+    return TAB_STATUSES.includes(tone) ? tone : null;
+}
+
+/**
+ * A tab as the server stores it: status as `{ tone }`, no client-only keys.
+ */
+export function serializeTabForServer(tab) {
+    const { openedAt, status, title, ...rest } = tab.toJSON(); // eslint-disable-line no-unused-vars
+    return { ...rest, title: typeof title === 'string' ? title.slice(0, 255) : title, status: status ? { tone: status } : null };
 }
 
 function normalizeScroll(scroll) {
@@ -140,7 +159,8 @@ export class WorkspaceTab {
         this.pinned = attrs.pinned === true;
         this.parked = isArray(attrs.parked) ? attrs.parked.filter((panel) => panel && typeof panel.id === 'string') : [];
         this.scroll = normalizeScroll(attrs.scroll);
-        this.openedAt = Number(attrs.openedAt) || Date.now();
+        // The server does not keep openedAt; tabs read from it are ordered by position.
+        this.openedAt = Number(attrs.openedAt) || Number(attrs.position) || Date.now();
     }
 
     get title() {
@@ -183,7 +203,7 @@ export class Workspace {
         this.id = id ?? newId(LOCAL_ID_PREFIX);
         this.name = name || DEFAULT_WORKSPACE_NAME;
         this.isDefault = isDefault === true;
-        this.tabs = (isArray(tabs) ? tabs : []).filter((tab) => tab && typeof tab === 'object').map((tab) => new WorkspaceTab(tab, service));
+        this.tabs = (isArray(tabs) ? tabs : []).filter((tab) => tab && typeof tab === 'object').map((tab, index) => new WorkspaceTab({ position: index + 1, ...tab }, service));
         this.activeTabId = this.tabs.some((tab) => tab.id === activeTabId) ? activeTabId : null;
     }
 
@@ -627,13 +647,18 @@ export default class WorkspaceService extends Service.extend(Evented) {
     }
 
     /**
-     * Create a workspace. It does not become active.
+     * Create a workspace. It does not become active. Returns null once the
+     * user has `MAX_WORKSPACES`.
      *
      * @method createWorkspace
      * @param {String} name
-     * @returns {Workspace}
+     * @returns {Workspace|null}
      */
     createWorkspace(name) {
+        if (this._workspaces.length >= MAX_WORKSPACES) {
+            return null;
+        }
+
         const ws = new Workspace({ name: String(name ?? '').trim() || DEFAULT_WORKSPACE_NAME }, this);
         this._workspaces = [...this._workspaces, ws];
         this.#ops.push({ type: 'create', ws });
@@ -1307,8 +1332,10 @@ export default class WorkspaceService extends Service.extend(Evented) {
                     continue;
                 }
 
+                // The server requires a url on every tab.
+                const tabs = ws.tabs.filter((tab) => tab.url).map(serializeTabForServer);
                 try {
-                    await this.fetch.put(`workspaces/${ws.id}/tabs`, { tabs: ws.tabs.map((tab) => tab.toJSON()), active_tab_id: ws.activeTabId }, { rawError: true });
+                    await this.fetch.put(`workspaces/${ws.id}/tabs`, { tabs, active_tab_id: tabs.some((tab) => tab.id === ws.activeTabId) ? ws.activeTabId : null }, { rawError: true });
                 } catch (error) {
                     this.#dirtyTabs.add(ws);
                     throw error;
