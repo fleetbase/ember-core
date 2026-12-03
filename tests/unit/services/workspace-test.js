@@ -1278,6 +1278,9 @@ module('Unit | Service | workspace', function (hooks) {
             assert.strictEqual(store.module, null, 'a menu item without a title or colour');
             assert.strictEqual(store.color, null);
 
+            this.owner.lookup('service:universe').headerMenuItems = undefined;
+            assert.strictEqual(service.openTab('/fleet-ops/operations/orders', { background: true }).module, null, 'no menu items');
+
             assert.false(service.renameWorkspace(service.activeWorkspace.id));
             assert.deepEqual(new WorkspaceTab({ scroll: { top: 'x', left: 5 } }).scroll, { top: 0, left: 5 });
         });
