@@ -29,6 +29,7 @@ export const hostServices = [
     'dock',
     'context-bar',
     'backdrop',
+    'workspace',
     'shell',
     'events',
     'intl',
