@@ -14,7 +14,8 @@ import { getExtensionMountPath } from './map-engines';
  *     1. fetch the runtime manifest (GET ~registry/v1/engines/runtime)
  *     2. drop engines the host already has, and engines whose release needs a
  *        module the host does not define
- *     3. append each engine's `<name>/config/environment` meta tag
+ *     3. append each engine's `<name>/config/environment` meta tag and define
+ *        that module from the manifest's `config`, so the engine gets it
  *     4. evaluate routes.js (`<name>/routes`) and host-app.js (the engine's
  *        `app/` re-exports into `@fleetbase/console/*`)
  *     5. fetch translations.json
@@ -282,6 +283,37 @@ export function appendConfigMeta(engine, doc = document) {
 }
 
 /**
+ * Define the engine's `<name>/config/environment` module from the manifest's
+ * `config` and require it, so that is the config the engine gets.
+ *
+ * The manifest's config is what the engine was built with plus the settings
+ * its instance gives it (an analytics key, a price id: values a build-time
+ * engine reads from the console build's environment). The engine's bundle
+ * defines the same module twice more when it loads: a reader of the meta tag in
+ * engine.js, then the built values in config/environment.js, which would win.
+ * loader.js ignores a `define()` of a module that has already been required, so
+ * neither replaces this one.
+ *
+ * @param {Object} engine
+ * @param {Object} [loader] `define` and `require`, loader.js's by default
+ * @return {Boolean} whether the module now holds the manifest's config
+ */
+export function defineConfigModule(engine, loader = window) {
+    if (!engine.config) {
+        return false;
+    }
+
+    const id = `${engine.name}/config/environment`;
+    const config = JSON.parse(JSON.stringify(engine.config));
+    loader.define(id, ['exports'], function (exports) {
+        Object.defineProperty(exports, '__esModule', { value: true });
+        exports.default = config;
+    });
+
+    return loader.require(id).default === config;
+}
+
+/**
  * Load a classic script. Script elements rather than eval so a strict
  * `script-src` CSP keeps working.
  *
@@ -351,6 +383,7 @@ async function checkCompatibility(engine, has) {
 
 async function loadEngineFiles(engine, doc, load) {
     appendConfigMeta(engine, doc);
+    defineConfigModule(engine);
 
     const [, , messages] = await Promise.all([load(engine.routes, doc), engine.hostApp ? load(engine.hostApp, doc) : null, engine.translations ? fetchJson(engine.translations) : []]);
 
