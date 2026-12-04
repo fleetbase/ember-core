@@ -174,6 +174,25 @@ module('Unit | Utility | load-installed-extensions', function (hooks) {
 
             assert.deepEqual(installed, [{ name: '@fleetbase/pallet-engine', version: '0.0.2' }]);
         });
+
+        test('an engine scoped to organizations is set up only where it is installed', async function (assert) {
+            const scoped = { ...runtimeEngine('@acme/widgets-engine'), scope: 'organization' };
+            const names = (list) => list.map((pkg) => pkg.name);
+
+            assert.deepEqual(names(await loadInstalledExtensions([], [scoped])), [], 'signed out: nobody has it');
+
+            this.authenticate();
+            assert.deepEqual(names(await loadInstalledExtensions([], [scoped])), [], 'signed in, not installed for this organization');
+
+            this.registryEngines = [{ name: '@acme/widgets-engine', version: '1.0.0' }];
+            assert.deepEqual(await loadInstalledExtensions([], [scoped]), [
+                { name: '@acme/widgets-engine', version: '1.0.0', route: 'widgets', fleetbase: { route: 'widgets' }, runtime: true },
+            ]);
+
+            this.registryEngines = [];
+            assert.deepEqual(names(await loadInstalledExtensions(['@acme/widgets-engine'], [scoped])), ['@acme/widgets-engine'], 'admin-configured engines are on for everyone');
+            assert.deepEqual(names(await loadInstalledExtensions([], [{ ...scoped, scope: 'instance' }])), ['@acme/widgets-engine'], 'an instance-wide engine needs no install record');
+        });
     });
 
     module('the core engine list', function () {

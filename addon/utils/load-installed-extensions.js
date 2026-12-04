@@ -9,8 +9,12 @@ import { runtimeSignature, toExtensionEntry } from './runtime-engines';
  * runtime engines (prebuilt releases mounted at boot, see utils/runtime-engines).
  *
  * A runtime engine counts as installed: the runtime manifest only lists
- * releases installed on this instance. When the build already has an engine,
- * its build-time entry wins and the runtime one is dropped.
+ * releases installed on this instance. The exception is an engine whose
+ * `scope` is `organization` (an instance that ships its extensions for
+ * everyone, such as Fleetbase Cloud): it is set up only when it is core,
+ * admin-configured or installed for the signed-in organization, like a
+ * build-time engine. When the build already has an engine, its build-time
+ * entry wins and the runtime one is dropped.
  *
  * @param {Array<String>} additionalCoreEngines Engines to treat as core (admin-configured)
  * @param {Array<Object>} runtimeEngines Prepared runtime engines (getRuntimeEngines())
@@ -46,7 +50,10 @@ export default async function loadInstalledExtensions(additionalCoreEngines = []
     const indexed = INDEXED_ENGINES.filter((pkg) => {
         return isInstalledEngine(pkg.name);
     });
-    const runtime = runtimeEngines.filter((engine) => !INDEXED_ENGINES.some((pkg) => pkg.name === engine.name)).map(toExtensionEntry);
+    const runtime = runtimeEngines
+        .filter((engine) => !INDEXED_ENGINES.some((pkg) => pkg.name === engine.name))
+        .filter((engine) => engine.scope !== 'organization' || isInstalledEngine(engine.name))
+        .map(toExtensionEntry);
 
     return [...indexed, ...runtime];
 }

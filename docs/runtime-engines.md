@@ -28,7 +28,7 @@ The engine's own copy of `ember-intl/translations` inside `engine-vendor.js` doe
    4. appends the config meta, loads `routes.js` and `host-app.js` with script elements (no eval, so a strict CSP keeps working), and fetches `translations.json`.
    5. wraps the router map.
 3. `register-runtime-engines` (console instance-initializer, after `load-asset-manifest` and before `load-extensions`) pushes the bundles, adds the translations and registers the extension loaders.
-4. `loadInstalledExtensions(core, getRuntimeEngines())` lists runtime engines after the build-time ones. If the build already has an engine, its build-time entry wins. The localStorage extensions cache is keyed on the runtime list's signature (`name@version,…`), so an install, update or removal invalidates it.
+4. `loadInstalledExtensions(core, getRuntimeEngines())` lists runtime engines after the build-time ones. If the build already has an engine, its build-time entry wins. An engine whose entry has `scope: "organization"` is listed only when it is core, admin-configured or installed for the signed-in organization (`GET ~registry/v1/engines`), like a build-time engine; every other runtime engine is on for the whole instance. The localStorage extensions cache is keyed on the runtime list's signature (`name@version,…`), so an install, update or removal invalidates it.
 
 ## Runtime manifest (`GET ~registry/v1/engines/runtime`)
 
@@ -52,7 +52,7 @@ The engine's own copy of `ember-intl/translations` inside `engine-vendor.js` doe
 }
 ```
 
-Each entry is the release's `manifest.json` `runtime` block plus `name`, `version`, `baseUrl` and `manifest`. Relative paths resolve against `baseUrl`. `extension` is either the standalone module's path, `true` (load the bundle and require `<name>/extension` from it), or `false` (the engine has no extension). An optional `requires` array inlines the module list, which saves the browser fetching `manifest.json`. The endpoint has to answer signed-out requests. The route map is built once at boot, before anyone signs in.
+Each entry is the release's `manifest.json` `runtime` block plus `name`, `version`, `baseUrl` and `manifest`. Relative paths resolve against `baseUrl`. `extension` is either the standalone module's path, `true` (load the bundle and require `<name>/extension` from it), or `false` (the engine has no extension). An optional `requires` array inlines the module list, which saves the browser fetching `manifest.json`. An optional `scope` is `"instance"` (the default) or `"organization"`: an API that ships its extensions for everyone, such as Fleetbase Cloud, sends `"organization"`, and an organization's install decides who gets the engine. The engine's routes are mounted either way. The endpoint has to answer signed-out requests. The route map is built once at boot, before anyone signs in.
 
 ## Building a release
 

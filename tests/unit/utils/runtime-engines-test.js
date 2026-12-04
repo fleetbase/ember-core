@@ -176,7 +176,14 @@ module('Unit | Utility | runtime-engines', function (hooks) {
                 extension: 'https://cdn.example.test/widgets/extension.js',
                 manifest: 'https://cdn.example.test/widgets/manifest.json',
                 requires: ['@fleetbase/ember-ui/components/button'],
+                scope: 'instance',
             });
+        });
+
+        test('an engine is for the whole instance unless the API scopes it to organizations', function (assert) {
+            assert.strictEqual(normalizeRuntimeEngine(rawEngine()).scope, 'instance');
+            assert.strictEqual(normalizeRuntimeEngine(rawEngine({ scope: 'organization' })).scope, 'organization');
+            assert.strictEqual(normalizeRuntimeEngine(rawEngine({ scope: 'anything else' })).scope, 'instance');
         });
 
         test('a minimal entry gets the build-time defaults', function (assert) {
