@@ -40,7 +40,7 @@ function normalizeCrumb(crumb) {
     }
 
     const normalized = { label: crumb.label };
-    for (const key of ['route', 'models', 'query', 'menu', 'split']) {
+    for (const key of ['route', 'models', 'query', 'menu', 'split', 'tabTitle']) {
         if (crumb[key] !== undefined) {
             normalized[key] = crumb[key];
         }

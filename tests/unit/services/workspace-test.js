@@ -639,6 +639,9 @@ module('Unit | Service | workspace', function (hooks) {
             this.contextBar.crumbs = [{ label: 'Fleet-Ops' }, { label: 'Orders' }];
             assert.strictEqual(tab.title, 'Orders');
 
+            this.contextBar.crumbs = [{ label: 'Fleet-Ops' }, { label: 'Orders' }, { label: 'Map', tabTitle: 'Orders · Map' }];
+            assert.strictEqual(tab.title, 'Orders · Map', 'a crumb can title its tab differently');
+
             this.router.trigger('routeWillChange', {});
             assert.strictEqual(tab.title, tab.savedTitle, 'mid-transition shows the saved title');
 
