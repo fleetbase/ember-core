@@ -169,6 +169,9 @@ export function normalizeRuntimeEngine(raw) {
         extension: extensionSource(baseUrl, raw.extension),
         manifest: optionalUrl(baseUrl, raw.manifest),
         requires: Array.isArray(raw.requires) ? raw.requires : null,
+        // `organization`: the instance has the engine for everyone and an organization's install decides who
+        // gets it (an image that ships its extensions, such as Fleetbase Cloud). Otherwise the whole instance.
+        scope: raw.scope === 'organization' ? 'organization' : 'instance',
     };
 }
 
