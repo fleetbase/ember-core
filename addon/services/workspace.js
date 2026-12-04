@@ -1,0 +1,1385 @@
+import Service, { inject as service } from '@ember/service';
+import Evented from '@ember/object/evented';
+import { tracked } from '@glimmer/tracking';
+import { isArray } from '@ember/array';
+import { getOwner } from '@ember/application';
+import { guidFor } from '@ember/object/internals';
+import { debounce, cancel, schedule } from '@ember/runloop';
+import { humanizeRouteSegment } from './context-bar';
+
+/**
+ * Most tabs one workspace holds. Opening one more closes the oldest unpinned tab.
+ *
+ * @type {Number}
+ */
+export const MAX_TABS = 12;
+
+/**
+ * `app-cache` key (user and company scoped) for the local copy of every workspace.
+ *
+ * @type {String}
+ */
+export const CACHE_KEY = 'workspaces';
+
+/**
+ * Milliseconds between the last change and the server sync.
+ *
+ * @type {Number}
+ */
+export const SYNC_DELAY = 800;
+
+/**
+ * Name of the workspace created when a user has none.
+ *
+ * @type {String}
+ */
+export const DEFAULT_WORKSPACE_NAME = 'Workspace';
+
+/**
+ * Tab statuses; anything else becomes null.
+ *
+ * @type {String[]}
+ */
+export const TAB_STATUSES = ['live', 'warn'];
+
+/**
+ * Only routes under this one become tabs.
+ *
+ * @type {String}
+ */
+export const TRACKED_ROUTE_PREFIX = 'console';
+
+/**
+ * The scrolling element whose position a tab saves: the canvas content layer,
+ * else the document.
+ *
+ * @type {String}
+ */
+export const SCROLL_SELECTOR = '[data-canvas-layer="content"]';
+
+/**
+ * Most workspaces one user holds (the server's limit).
+ *
+ * @type {Number}
+ */
+export const MAX_WORKSPACES = 24;
+
+const LOCAL_ID_PREFIX = 'local-';
+const SUBSTATE = /(^|[._-])(loading|error)$/;
+
+function newId(prefix) {
+    const random = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now().toString(36)}-${guidFor({})}`;
+    return `${prefix}${random}`;
+}
+
+function isLocalId(id) {
+    return typeof id === 'string' && id.startsWith(LOCAL_ID_PREFIX);
+}
+
+/**
+ * Tab status from the client form ('live') or the server form ({ tone: 'live' }).
+ */
+function normalizeStatus(status) {
+    const tone = status && typeof status === 'object' ? status.tone : status;
+    return TAB_STATUSES.includes(tone) ? tone : null;
+}
+
+/**
+ * A tab as the server stores it: status as `{ tone }`, no client-only keys.
+ */
+export function serializeTabForServer(tab) {
+    const { openedAt, status, title, ...rest } = tab.toJSON(); // eslint-disable-line no-unused-vars
+    return { ...rest, title: typeof title === 'string' ? title.slice(0, 255) : title, status: status ? { tone: status } : null };
+}
+
+function normalizeScroll(scroll) {
+    if (!scroll || typeof scroll !== 'object') {
+        return { top: 0, left: 0 };
+    }
+
+    return { top: Number(scroll.top) || 0, left: Number(scroll.left) || 0 };
+}
+
+function plainObject(value) {
+    return value && typeof value === 'object' && !isArray(value) ? { ...value } : {};
+}
+
+/**
+ * Params of a route and its parents, root first, as a flat list of models.
+ */
+function modelsOf(routeInfo) {
+    const chain = [];
+    for (let info = routeInfo; info; info = info.parent) {
+        chain.unshift(info);
+    }
+
+    return chain.flatMap((info) => Object.values(info.params ?? {}));
+}
+
+function isTrackedRoute(name) {
+    return typeof name === 'string' && (name === TRACKED_ROUTE_PREFIX || name.startsWith(`${TRACKED_ROUTE_PREFIX}.`)) && !SUBSTATE.test(name);
+}
+
+/**
+ * One taskbar tab: a saved location plus what the taskbar shows for it.
+ *
+ * `title` is live for the active tab once its route has settled (the context
+ * bar's last crumb); every other tab shows the title saved when it was left.
+ *
+ * @class WorkspaceTab
+ */
+export class WorkspaceTab {
+    @tracked url;
+    @tracked route;
+    @tracked models;
+    @tracked query;
+    @tracked savedTitle;
+    @tracked module;
+    @tracked color;
+    @tracked badge;
+    @tracked status;
+    @tracked pinned;
+    @tracked parked;
+    @tracked scroll;
+
+    #service;
+
+    constructor(attrs = {}, service = null) {
+        this.#service = service;
+        this.id = typeof attrs.id === 'string' && attrs.id ? attrs.id : newId('tab-');
+        this.url = attrs.url ?? null;
+        this.route = attrs.route ?? null;
+        this.models = isArray(attrs.models) ? [...attrs.models] : [];
+        this.query = plainObject(attrs.query);
+        this.savedTitle = attrs.title ?? (this.route ? humanizeRouteSegment(this.route) : (this.url ?? ''));
+        this.module = attrs.module ?? null;
+        this.color = attrs.color ?? null;
+        this.badge = attrs.badge ?? null;
+        this.status = normalizeStatus(attrs.status);
+        this.pinned = attrs.pinned === true;
+        this.parked = isArray(attrs.parked) ? attrs.parked.filter((panel) => panel && typeof panel.id === 'string') : [];
+        this.scroll = normalizeScroll(attrs.scroll);
+        // The server does not keep openedAt; tabs read from it are ordered by position.
+        this.openedAt = Number(attrs.openedAt) || Number(attrs.position) || Date.now();
+    }
+
+    get title() {
+        return this.#service?.liveTitleFor(this) ?? this.savedTitle;
+    }
+
+    toJSON() {
+        return {
+            id: this.id,
+            url: this.url,
+            route: this.route,
+            models: [...this.models],
+            query: { ...this.query },
+            title: this.title,
+            module: this.module,
+            color: this.color,
+            badge: this.badge,
+            status: this.status,
+            pinned: this.pinned,
+            parked: this.parked.map((panel) => ({ ...panel })),
+            scroll: { ...this.scroll },
+            openedAt: this.openedAt,
+        };
+    }
+}
+
+/**
+ * A named set of tabs.
+ *
+ * @class Workspace
+ */
+export class Workspace {
+    @tracked id;
+    @tracked name;
+    @tracked isDefault;
+    @tracked tabs;
+    @tracked activeTabId;
+
+    constructor({ id, name, isDefault = false, tabs = [], activeTabId = null } = {}, service = null) {
+        this.id = id ?? newId(LOCAL_ID_PREFIX);
+        this.name = name || DEFAULT_WORKSPACE_NAME;
+        this.isDefault = isDefault === true;
+        this.tabs = (isArray(tabs) ? tabs : []).filter((tab) => tab && typeof tab === 'object').map((tab, index) => new WorkspaceTab({ position: index + 1, ...tab }, service));
+        this.activeTabId = this.tabs.some((tab) => tab.id === activeTabId) ? activeTabId : null;
+    }
+
+    get activeTab() {
+        return this.tabs.find((tab) => tab.id === this.activeTabId) ?? null;
+    }
+
+    toJSON() {
+        return {
+            id: this.id,
+            name: this.name,
+            isDefault: this.isDefault,
+            activeTabId: this.activeTabId,
+            tabs: this.tabs.map((tab) => tab.toJSON()),
+        };
+    }
+}
+
+/**
+ * Read one workspace from the server's or the cache's shape.
+ */
+export function readWorkspace(raw) {
+    if (!raw || typeof raw !== 'object') {
+        return null;
+    }
+
+    const id = raw.uuid ?? raw.public_id ?? raw.id;
+    if (!id) {
+        return null;
+    }
+
+    return {
+        id: String(id),
+        name: raw.name,
+        isDefault: (raw.is_default ?? raw.isDefault) === true || raw.is_default === 1,
+        isActive: (raw.is_active ?? raw.isActive) === true || raw.is_active === 1,
+        activeTabId: raw.active_tab_id ?? raw.activeTabId ?? null,
+        tabs: isArray(raw.tabs) ? raw.tabs : [],
+    };
+}
+
+/**
+ * Read a list of workspaces from `{ workspaces: [] }` or a bare array.
+ */
+export function readWorkspaceList(response) {
+    const list = isArray(response) ? response : response?.workspaces;
+    return (isArray(list) ? list : []).map(readWorkspace).filter(Boolean);
+}
+
+/**
+ * WorkspaceService
+ *
+ * The canvas shell's taskbar state: named workspaces, each with up to 12 tabs.
+ *
+ * - The active tab follows the router: every transition under `console`
+ *   updates its url, route, models and query. Its title is the context bar's
+ *   last crumb. When there is no active tab, the current page becomes one.
+ * - Focusing a tab parks the panels open on the tab being left, transitions to
+ *   the focused tab's saved URL, then restores its scroll and panels.
+ * - Tabs and workspaces live in a server table (`int/v1/workspaces`), with an
+ *   `app-cache` copy for instant boot and offline use. Changes are written to
+ *   the cache at once and synced to the server after `syncDelay` ms. If the
+ *   endpoints can't be reached at boot, the service runs from the cache only.
+ *
+ * Events (Evented): `tab.opened`, `tab.closed`, `tab.evicted` (tab, workspace),
+ * `tab.limit` (workspace), `workspace.switched`, `panel.parked`,
+ * `panel.unparked`, `sync.failed` (error).
+ *
+ * The console calls `restore()` once the current user is loaded.
+ *
+ * @class WorkspaceService
+ * @extends Service
+ */
+export default class WorkspaceService extends Service.extend(Evented) {
+    @service router;
+    @service fetch;
+    @service appCache;
+    @service universe;
+    @service('context-bar') contextBar;
+
+    @tracked _workspaces = [];
+    @tracked activeWorkspaceId = null;
+    @tracked isRestored = false;
+    @tracked routeSettled = true;
+
+    /**
+     * Whether the server endpoints answered: null until `restore()` has tried.
+     *
+     * @type {Boolean|null}
+     */
+    @tracked serverAvailable = null;
+
+    /**
+     * Milliseconds to wait after the last change before syncing.
+     *
+     * @type {Number}
+     */
+    syncDelay = SYNC_DELAY;
+
+    #listening = false;
+    #restoring = null;
+    #syncTimer = null;
+    #flushing = null;
+    #ops = [];
+    #dirtyTabs = new Set();
+    #activatePending = false;
+    #pendingFocus = null;
+    #needsAdopt = false;
+    #liveOverlays = new Map();
+    #restorers = new Map();
+
+    constructor() {
+        super(...arguments);
+
+        if (typeof this.router?.on === 'function') {
+            this.router.on('routeWillChange', this, this.#onRouteWillChange);
+            this.router.on('routeDidChange', this, this.#onRouteDidChange);
+            this.#listening = true;
+        }
+    }
+
+    willDestroy() {
+        super.willDestroy(...arguments);
+        cancel(this.#syncTimer);
+
+        if (this.#listening) {
+            this.router.off('routeWillChange', this, this.#onRouteWillChange);
+            this.router.off('routeDidChange', this, this.#onRouteDidChange);
+            this.#listening = false;
+        }
+    }
+
+    // ============================================================================
+    // Reading
+    // ============================================================================
+
+    /**
+     * Every workspace: `{ id, name, isDefault, tabs, activeTabId }`.
+     *
+     * @computed workspaces
+     * @returns {Array<Workspace>}
+     */
+    get workspaces() {
+        return this._workspaces;
+    }
+
+    /**
+     * @computed activeWorkspace
+     * @returns {Workspace|null}
+     */
+    get activeWorkspace() {
+        return this._workspaces.find((ws) => ws.id === this.activeWorkspaceId) ?? null;
+    }
+
+    /**
+     * The active workspace's tabs, in taskbar order.
+     *
+     * @computed tabs
+     * @returns {Array<WorkspaceTab>}
+     */
+    get tabs() {
+        return this.activeWorkspace?.tabs ?? [];
+    }
+
+    /**
+     * @computed activeTab
+     * @returns {WorkspaceTab|null}
+     */
+    get activeTab() {
+        return this.activeWorkspace?.activeTab ?? null;
+    }
+
+    /**
+     * Find a tab in the active workspace.
+     *
+     * @method getTab
+     * @param {String} id Tab id
+     * @returns {WorkspaceTab|null}
+     */
+    getTab(id) {
+        return this.tabs.find((tab) => tab.id === id) ?? null;
+    }
+
+    /**
+     * The live title of a tab: the context bar's last crumb while the tab is
+     * active and its route has settled, else null.
+     *
+     * @method liveTitleFor
+     * @param {WorkspaceTab} tab
+     * @returns {String|null}
+     */
+    liveTitleFor(tab) {
+        if (!this.routeSettled || this.activeTab !== tab) {
+            return null;
+        }
+
+        const crumbs = this.contextBar?.crumbs;
+        return isArray(crumbs) && crumbs.length ? (crumbs[crumbs.length - 1]?.label ?? null) : null;
+    }
+
+    // ============================================================================
+    // Tabs
+    // ============================================================================
+
+    /**
+     * Open a tab for a route or URL in the active workspace. A tab already at
+     * the same URL is focused instead. When the workspace is full, the oldest
+     * unpinned tab closes (`tab.evicted`); when every other tab is pinned,
+     * nothing opens (`tab.limit`) and null is returned.
+     *
+     * @method openTab
+     * @param {String} routeOrUrl Route name, or a URL starting with '/'
+     * @param {Object} [options]
+     * @param {Array} [options.models] Route models
+     * @param {Object} [options.query] Query params
+     * @param {String} [options.title] Title until the page sets its crumbs
+     * @param {Boolean} [options.background] Add without focusing
+     * @returns {WorkspaceTab|null}
+     */
+    openTab(routeOrUrl, { models = [], query = {}, title, background = false } = {}) {
+        const ws = this.#ensureWorkspace();
+        const location = this.#locate(routeOrUrl, models, query);
+        if (!location) {
+            return null;
+        }
+
+        const existing = ws.tabs.find((tab) => tab.url === location.url);
+        if (existing) {
+            if (!background) {
+                this.focusTab(existing.id);
+            }
+            return existing;
+        }
+
+        const tab = this.#addTab(ws, { ...location, title });
+        if (!tab) {
+            return null;
+        }
+
+        if (background) {
+            this.#changed(ws);
+        } else {
+            this.focusTab(tab.id);
+        }
+
+        return tab;
+    }
+
+    /**
+     * Close a tab. Closing the active tab focuses its right neighbour, else its left.
+     *
+     * @method closeTab
+     * @param {String} id Tab id
+     * @returns {Boolean} Whether a tab closed
+     */
+    closeTab(id) {
+        const ws = this.activeWorkspace;
+        const index = ws?.tabs.findIndex((tab) => tab.id === id) ?? -1;
+        if (index === -1) {
+            return false;
+        }
+
+        const tab = ws.tabs[index];
+        const wasActive = ws.activeTabId === id;
+        ws.tabs = ws.tabs.filter((open) => open !== tab);
+        tab.parked.forEach((panel) => this.#liveOverlays.delete(panel.id));
+
+        if (wasActive) {
+            this.#parkOpenOverlays(null);
+            ws.activeTabId = null;
+            const neighbour = ws.tabs[index] ?? ws.tabs[index - 1];
+            if (neighbour) {
+                this.focusTab(neighbour.id);
+            }
+        }
+
+        this.trigger('tab.closed', tab, ws);
+        this.#changed(ws);
+        return true;
+    }
+
+    /**
+     * Focus a tab: park the current tab's panels, go to the tab's saved URL,
+     * then restore its scroll and panels.
+     *
+     * @method focusTab
+     * @param {String} id Tab id
+     * @returns {WorkspaceTab|null}
+     */
+    focusTab(id) {
+        const ws = this.activeWorkspace;
+        const tab = ws?.tabs.find((open) => open.id === id);
+        if (!tab) {
+            return null;
+        }
+
+        if (ws.activeTabId === id) {
+            return tab;
+        }
+
+        this.#leaveTab(ws.activeTab);
+        ws.activeTabId = id;
+        this.#activatePending = true;
+        this.#goTo(tab);
+        this.#changed(ws);
+        return tab;
+    }
+
+    /**
+     * Move a tab to a new index. Pinned tabs stay ahead of unpinned ones, so the
+     * index is clamped to the tab's group.
+     *
+     * @method moveTab
+     * @param {String} id Tab id
+     * @param {Number} toIndex Target index
+     * @returns {Boolean} Whether the tab moved
+     */
+    moveTab(id, toIndex) {
+        const ws = this.activeWorkspace;
+        const tab = ws?.tabs.find((open) => open.id === id);
+        if (!tab) {
+            return false;
+        }
+
+        const rest = ws.tabs.filter((open) => open !== tab);
+        const pinnedCount = rest.filter((open) => open.pinned).length;
+        const [min, max] = tab.pinned ? [0, pinnedCount] : [pinnedCount, rest.length];
+        const index = Math.min(Math.max(Number(toIndex) || 0, min), max);
+
+        rest.splice(index, 0, tab);
+        ws.tabs = rest;
+        this.#changed(ws);
+        return true;
+    }
+
+    /**
+     * Pin or unpin a tab. Pinned tabs sit at the start and are never evicted.
+     *
+     * @method pinTab
+     * @param {String} id Tab id
+     * @param {Boolean} [pinned=true]
+     * @returns {Boolean} Whether the tab exists
+     */
+    pinTab(id, pinned = true) {
+        const ws = this.activeWorkspace;
+        const tab = ws?.tabs.find((open) => open.id === id);
+        if (!tab) {
+            return false;
+        }
+
+        tab.pinned = pinned === true;
+        const others = ws.tabs.filter((open) => open !== tab);
+        const pinnedCount = others.filter((open) => open.pinned).length;
+        others.splice(pinnedCount, 0, tab);
+        ws.tabs = others;
+        this.#changed(ws);
+        return true;
+    }
+
+    /**
+     * Update what the taskbar shows for a tab.
+     *
+     * @method updateTab
+     * @param {String} id Tab id
+     * @param {Object} changes `{ title, module, color, badge, status }`
+     * @returns {WorkspaceTab|null}
+     */
+    updateTab(id, changes = {}) {
+        const tab = this.getTab(id);
+        if (!tab) {
+            return null;
+        }
+
+        if ('title' in changes) tab.savedTitle = changes.title;
+        if ('module' in changes) tab.module = changes.module ?? null;
+        if ('color' in changes) tab.color = changes.color ?? null;
+        if ('badge' in changes) tab.badge = changes.badge ?? null;
+        if ('status' in changes) tab.status = normalizeStatus(changes.status);
+
+        this.#changed(this.activeWorkspace);
+        return tab;
+    }
+
+    /**
+     * Focus the tab after the active one, wrapping around.
+     *
+     * @method focusNext
+     * @returns {WorkspaceTab|null}
+     */
+    focusNext() {
+        return this.#focusOffset(1);
+    }
+
+    /**
+     * Focus the tab before the active one, wrapping around.
+     *
+     * @method focusPrev
+     * @returns {WorkspaceTab|null}
+     */
+    focusPrev() {
+        return this.#focusOffset(-1);
+    }
+
+    // ============================================================================
+    // Workspaces
+    // ============================================================================
+
+    /**
+     * Make a workspace active and go to its active tab. A workspace with no
+     * tabs starts with the current page.
+     *
+     * @method switchWorkspace
+     * @param {String} id Workspace id
+     * @returns {Workspace|null}
+     */
+    switchWorkspace(id) {
+        const ws = this._workspaces.find((open) => open.id === id);
+        if (!ws) {
+            return null;
+        }
+
+        if (ws === this.activeWorkspace) {
+            return ws;
+        }
+
+        this.#leaveTab(this.activeTab);
+        this.activeWorkspaceId = ws.id;
+        this.#activatePending = true;
+
+        const tab = ws.activeTab ?? ws.tabs[0];
+        if (tab) {
+            ws.activeTabId = tab.id;
+            this.#goTo(tab);
+        } else {
+            this.#adoptCurrentRoute();
+        }
+
+        this.trigger('workspace.switched', ws);
+        this.#changed(ws);
+        return ws;
+    }
+
+    /**
+     * Create a workspace. It does not become active. Returns null once the
+     * user has `MAX_WORKSPACES`.
+     *
+     * @method createWorkspace
+     * @param {String} name
+     * @returns {Workspace|null}
+     */
+    createWorkspace(name) {
+        if (this._workspaces.length >= MAX_WORKSPACES) {
+            return null;
+        }
+
+        const ws = new Workspace({ name: String(name ?? '').trim() || DEFAULT_WORKSPACE_NAME }, this);
+        this._workspaces = [...this._workspaces, ws];
+        this.#ops.push({ type: 'create', ws });
+        this.#changed(null);
+        return ws;
+    }
+
+    /**
+     * Rename a workspace.
+     *
+     * @method renameWorkspace
+     * @param {String} id Workspace id
+     * @param {String} name New name; blank names are refused
+     * @returns {Boolean} Whether it was renamed
+     */
+    renameWorkspace(id, name) {
+        const ws = this._workspaces.find((open) => open.id === id);
+        const trimmed = String(name ?? '').trim();
+        if (!ws || !trimmed) {
+            return false;
+        }
+
+        ws.name = trimmed;
+        this.#ops.push({ type: 'rename', ws });
+        this.#changed(null);
+        return true;
+    }
+
+    /**
+     * Delete a workspace. The default workspace can't be deleted; deleting the
+     * active one switches to the default.
+     *
+     * @method deleteWorkspace
+     * @param {String} id Workspace id
+     * @returns {Boolean} Whether it was deleted
+     */
+    deleteWorkspace(id) {
+        const ws = this._workspaces.find((open) => open.id === id);
+        if (!ws || ws.isDefault || this._workspaces.length < 2) {
+            return false;
+        }
+
+        if (ws === this.activeWorkspace) {
+            const fallback = this._workspaces.find((open) => open.isDefault) ?? this._workspaces.find((open) => open !== ws);
+            this.switchWorkspace(fallback.id);
+        }
+
+        this._workspaces = this._workspaces.filter((open) => open !== ws);
+        this.#dirtyTabs.delete(ws);
+        ws.tabs.forEach((tab) => tab.parked.forEach((panel) => this.#liveOverlays.delete(panel.id)));
+        this.#ops.push({ type: 'delete', ws });
+        this.#changed(null);
+        return true;
+    }
+
+    // ============================================================================
+    // Parked panels
+    // ============================================================================
+
+    /**
+     * Register how to rebuild a parked panel after a reload. The function gets
+     * the parked descriptor and returns (or resolves to) a resource-context-panel
+     * overlay definition. `type` matches `descriptor.restore.type`, else the
+     * parked resource's model name.
+     *
+     * @method registerPanelRestorer
+     * @param {String} type
+     * @param {Function} restorer `(descriptor) => definition | Promise<definition>`
+     */
+    registerPanelRestorer(type, restorer) {
+        if (typeof type !== 'string' || typeof restorer !== 'function') {
+            throw new Error('registerPanelRestorer(type, restorer) needs a string type and a function');
+        }
+
+        this.#restorers.set(type, restorer);
+    }
+
+    /**
+     * Park a resource-context-panel overlay on the active tab: take it out of
+     * the overlay stack and list it in the tab's `parked` panels.
+     *
+     * Descriptor: `{ id, title, size, activeTab, resource: { type, id } | null, restore }`.
+     *
+     * @method parkPanel
+     * @param {Object|String} def Overlay definition, or the id of an open overlay
+     * @returns {Object|null} The parked descriptor
+     */
+    parkPanel(def) {
+        return this.#park(def, false);
+    }
+
+    /**
+     * Bring a parked panel back. A panel parked on another tab of the active
+     * workspace focuses that tab first. After a reload the overlay is rebuilt
+     * with the restorer registered for it; without one the panel is dropped.
+     *
+     * @method unparkPanel
+     * @param {String} id Panel (overlay) id
+     * @returns {Promise<Object|null>} The restored overlay definition
+     */
+    async unparkPanel(id) {
+        const owner = this.tabs.find((tab) => tab.parked.some((panel) => panel.id === id));
+        if (!owner) {
+            return null;
+        }
+
+        if (owner !== this.activeTab) {
+            this.focusTab(owner.id);
+        }
+
+        const descriptor = owner.parked.find((panel) => panel.id === id);
+        owner.parked = owner.parked.filter((panel) => panel !== descriptor);
+        this.#changed(this.activeWorkspace);
+
+        const overlay = await this.#reopen(descriptor);
+        if (overlay) {
+            this.trigger('panel.unparked', descriptor, overlay);
+        }
+        return overlay;
+    }
+
+    // ============================================================================
+    // Boot and persistence
+    // ============================================================================
+
+    /**
+     * Load workspaces: the cache first (instant), then the server. Safe to call
+     * more than once; later calls return the first call's promise.
+     *
+     * When the cache holds changes the server never got (offline, or the
+     * endpoints were missing), the cache wins and is pushed to the server.
+     * Otherwise the server wins. Any failure of the first request leaves the
+     * service on the cache only.
+     *
+     * @method restore
+     * @returns {Promise<void>}
+     */
+    restore() {
+        if (!this.#restoring) {
+            this.#restoring = this.#restore();
+        }
+        return this.#restoring;
+    }
+
+    /**
+     * Ask the server again, e.g. after coming back online.
+     *
+     * @method reload
+     * @returns {Promise<void>}
+     */
+    reload() {
+        this.#restoring = this.#restore();
+        return this.#restoring;
+    }
+
+    /**
+     * Send pending changes to the server now.
+     *
+     * @method flush
+     * @returns {Promise<void>}
+     */
+    flush() {
+        cancel(this.#syncTimer);
+        this.#syncTimer = null;
+
+        if (this.serverAvailable !== true) {
+            return Promise.resolve();
+        }
+
+        if (!this.#flushing) {
+            this.#flushing = this.#sync().finally(() => {
+                this.#flushing = null;
+            });
+        }
+
+        return this.#flushing;
+    }
+
+    // ============================================================================
+    // Internals: router
+    // ============================================================================
+
+    #onRouteWillChange(transition) {
+        if (!transition?.queryParamsOnly) {
+            this.routeSettled = false;
+        }
+    }
+
+    #onRouteDidChange() {
+        this.routeSettled = true;
+
+        if (!this.isRestored || !isTrackedRoute(this.router.currentRouteName)) {
+            return;
+        }
+
+        const ws = this.#ensureWorkspace();
+        const tab = ws.activeTab;
+        if (!tab || this.#needsAdopt) {
+            this.#adoptCurrentRoute();
+            return;
+        }
+
+        Object.assign(tab, this.#currentLocation());
+        Object.assign(tab, this.#moduleFor(tab.route, tab));
+
+        if (this.#pendingFocus === tab) {
+            this.#pendingFocus = null;
+            this.#arrive(tab);
+        }
+
+        this.#changed(ws);
+    }
+
+    #currentLocation() {
+        const info = this.router.currentRoute;
+        return {
+            url: this.router.currentURL,
+            route: this.router.currentRouteName,
+            models: modelsOf(info),
+            query: plainObject(info?.queryParams),
+        };
+    }
+
+    /**
+     * Make the current page the active tab: an existing tab at this URL, else a
+     * new one. Runs at boot (the loaded URL may be a deep link, so it must not
+     * overwrite the saved active tab) and whenever there is no active tab.
+     */
+    #adoptCurrentRoute() {
+        if (!isTrackedRoute(this.router.currentRouteName)) {
+            return null;
+        }
+
+        const ws = this.#ensureWorkspace();
+        const location = this.#currentLocation();
+        let tab = ws.tabs.find((open) => open.url === location.url);
+
+        if (!tab) {
+            tab = this.#addTab(ws, location);
+            if (!tab) {
+                return null;
+            }
+        }
+
+        if (ws.activeTabId !== tab.id) {
+            ws.activeTabId = tab.id;
+            this.#activatePending = true;
+        }
+
+        this.#needsAdopt = false;
+        this.#arrive(tab);
+        this.#changed(ws);
+        return tab;
+    }
+
+    #locate(routeOrUrl, models, query) {
+        if (typeof routeOrUrl !== 'string' || !routeOrUrl) {
+            return null;
+        }
+
+        if (routeOrUrl.startsWith('/')) {
+            let info = null;
+            try {
+                info = this.router.recognize(routeOrUrl);
+            } catch (_) {
+                info = null;
+            }
+
+            return { url: routeOrUrl, route: info?.name ?? null, models: info ? modelsOf(info) : [], query: plainObject(info?.queryParams) };
+        }
+
+        const list = isArray(models) ? models : [models];
+        let url;
+        try {
+            url = this.router.urlFor(routeOrUrl, ...list, { queryParams: plainObject(query) });
+        } catch (_) {
+            return null;
+        }
+
+        return { url, route: routeOrUrl, models: list.map((model) => model?.id ?? model), query: plainObject(query) };
+    }
+
+    #moduleFor(route, fallback = {}) {
+        let best = null;
+        for (const item of this.universe?.headerMenuItems ?? []) {
+            if (!item?.route || item._isShortcut) continue;
+            const matches = route === item.route || (typeof route === 'string' && route.startsWith(`${item.route}.`));
+            if (matches && (!best || item.route.length > best.route.length)) {
+                best = item;
+            }
+        }
+
+        return best ? { module: best.title ?? null, color: best.color ?? null } : { module: fallback.module ?? null, color: fallback.color ?? null };
+    }
+
+    // ============================================================================
+    // Internals: tabs
+    // ============================================================================
+
+    #ensureWorkspace() {
+        let ws = this.activeWorkspace;
+        if (ws) {
+            return ws;
+        }
+
+        ws = this._workspaces.find((open) => open.isDefault) ?? this._workspaces[0];
+        if (!ws) {
+            ws = new Workspace({ name: DEFAULT_WORKSPACE_NAME, isDefault: true }, this);
+            this._workspaces = [...this._workspaces, ws];
+            this.#ops.push({ type: 'create', ws });
+        }
+
+        this.activeWorkspaceId = ws.id;
+        this.#activatePending = true;
+        return ws;
+    }
+
+    #addTab(ws, { url, route, models, query, title }) {
+        const tab = new WorkspaceTab({ url, route, models, query, title, ...this.#moduleFor(route) }, this);
+
+        if (ws.tabs.length >= MAX_TABS) {
+            const evictable = ws.tabs.filter((open) => !open.pinned && open.id !== ws.activeTabId).sort((a, b) => a.openedAt - b.openedAt)[0];
+            if (!evictable) {
+                this.trigger('tab.limit', ws);
+                return null;
+            }
+
+            ws.tabs = ws.tabs.filter((open) => open !== evictable);
+            evictable.parked.forEach((panel) => this.#liveOverlays.delete(panel.id));
+            this.trigger('tab.evicted', evictable, ws);
+        }
+
+        ws.tabs = [...ws.tabs, tab];
+        this.trigger('tab.opened', tab, ws);
+        return tab;
+    }
+
+    #focusOffset(offset) {
+        const tabs = this.tabs;
+        if (!tabs.length) {
+            return null;
+        }
+
+        const index = tabs.findIndex((tab) => tab.id === this.activeWorkspace.activeTabId);
+        const next = tabs[(Math.max(index, 0) + offset + tabs.length) % tabs.length];
+        return this.focusTab(next.id);
+    }
+
+    /**
+     * Save what a tab needs to come back: its title, scroll and open panels.
+     */
+    #leaveTab(tab) {
+        if (!tab) {
+            return;
+        }
+
+        tab.savedTitle = tab.title;
+        tab.scroll = this.#readScroll();
+        this.#parkOpenOverlays(tab);
+    }
+
+    #goTo(tab) {
+        if (!tab.url || tab.url === this.router.currentURL) {
+            this.#pendingFocus = null;
+            this.#arrive(tab);
+            return;
+        }
+
+        this.#pendingFocus = tab;
+        try {
+            const transition = this.router.transitionTo(tab.url);
+            transition?.catch?.(() => {});
+        } catch (_) {
+            this.#pendingFocus = null;
+        }
+    }
+
+    /**
+     * Restore a tab's scroll and its auto-parked panels once its page has rendered.
+     */
+    #arrive(tab) {
+        const scroll = { ...tab.scroll };
+        const panels = tab.parked.filter((panel) => panel.auto);
+        if (panels.length) {
+            tab.parked = tab.parked.filter((panel) => !panel.auto);
+        }
+
+        schedule('afterRender', this, () => {
+            if (this.isDestroying || this.isDestroyed) {
+                return;
+            }
+
+            this.#writeScroll(scroll);
+            panels.reduce((chain, panel) => chain.then(() => this.#reopen(panel)), Promise.resolve());
+        });
+    }
+
+    get #scrollElement() {
+        return document.querySelector(SCROLL_SELECTOR) ?? document.scrollingElement;
+    }
+
+    #readScroll() {
+        const element = this.#scrollElement;
+        return { top: element.scrollTop, left: element.scrollLeft };
+    }
+
+    #writeScroll({ top, left }) {
+        const element = this.#scrollElement;
+        element.scrollTop = top;
+        element.scrollLeft = left;
+    }
+
+    // ============================================================================
+    // Internals: panels
+    // ============================================================================
+
+    get #panels() {
+        return getOwner(this).lookup('service:resource-context-panel') ?? null;
+    }
+
+    /**
+     * Park every overlay open right now, so it comes back with the tab. With no
+     * tab, the overlays are just closed.
+     */
+    #parkOpenOverlays(tab) {
+        const panels = this.#panels;
+        const open = isArray(panels?.overlays) ? [...panels.overlays] : [];
+
+        for (const overlay of open) {
+            if (tab) {
+                this.#park(overlay, true, tab);
+            } else {
+                panels.close?.(overlay.id);
+            }
+        }
+    }
+
+    #park(def, auto, tab = this.activeTab) {
+        const panels = this.#panels;
+        const overlay = typeof def === 'string' ? (panels?.getById?.(def) ?? null) : def;
+        if (!overlay || typeof overlay !== 'object' || !overlay.id || !tab) {
+            return null;
+        }
+
+        const activeTab = panels?.getActiveTab?.(overlay.id) ?? null;
+        if (panels?.isOpen?.(overlay.id)) {
+            panels.park(overlay.id);
+        }
+
+        const descriptor = this.#describe(overlay, activeTab, auto);
+        this.#liveOverlays.set(overlay.id, overlay);
+        tab.parked = [...tab.parked.filter((panel) => panel.id !== overlay.id), descriptor];
+
+        this.trigger('panel.parked', descriptor, tab);
+        this.#changed(this.activeWorkspace);
+        return descriptor;
+    }
+
+    #describe(overlay, activeTab, auto) {
+        const resource = overlay.resource ?? overlay.model;
+        const type = resource?.constructor?.modelName ?? resource?._internalModel?.modelName ?? null;
+        const descriptor = {
+            id: overlay.id,
+            title: overlay.title ?? overlay.name ?? resource?.name ?? resource?.public_id ?? null,
+            size: overlay.size ?? null,
+            activeTab,
+            resource: type && resource?.id ? { type, id: String(resource.id) } : null,
+            restore: overlay.restore && typeof overlay.restore === 'object' ? { ...overlay.restore } : null,
+        };
+
+        if (auto) {
+            descriptor.auto = true;
+        }
+
+        return descriptor;
+    }
+
+    async #reopen(descriptor) {
+        const panels = this.#panels;
+        if (!panels) {
+            return null;
+        }
+
+        if (panels.isParked?.(descriptor.id)) {
+            this.#liveOverlays.delete(descriptor.id);
+            return panels.unpark(descriptor.id);
+        }
+
+        let overlay = this.#liveOverlays.get(descriptor.id) ?? null;
+        if (!overlay) {
+            const restorer = this.#restorers.get(descriptor.restore?.type) ?? this.#restorers.get(descriptor.resource?.type);
+            try {
+                overlay = restorer ? await restorer(descriptor) : null;
+            } catch (_) {
+                overlay = null;
+            }
+        }
+
+        this.#liveOverlays.delete(descriptor.id);
+        if (!overlay) {
+            return null;
+        }
+
+        if (!overlay.id) {
+            overlay.id = descriptor.id;
+        }
+
+        if (descriptor.activeTab && !overlay.initialTab) {
+            overlay.initialTab = descriptor.activeTab;
+        }
+
+        panels.open(overlay);
+        return overlay;
+    }
+
+    // ============================================================================
+    // Internals: persistence
+    // ============================================================================
+
+    #changed(ws) {
+        if (ws) {
+            this.#dirtyTabs.add(ws);
+        }
+
+        this.#writeCache();
+
+        if (this.serverAvailable === true) {
+            this.#syncTimer = debounce(this, this.flush, this.syncDelay);
+        }
+    }
+
+    #hasPending() {
+        return this.#ops.length > 0 || this.#dirtyTabs.size > 0 || this.#activatePending;
+    }
+
+    #writeCache() {
+        try {
+            this.appCache.set(CACHE_KEY, {
+                activeWorkspaceId: this.activeWorkspaceId,
+                dirty: this.#hasPending(),
+                workspaces: this._workspaces.map((ws) => ws.toJSON()),
+            });
+        } catch (_) {
+            // Storage full or unavailable: the server copy still syncs.
+        }
+    }
+
+    #readCache() {
+        let cached;
+        try {
+            cached = this.appCache.get(CACHE_KEY);
+        } catch (_) {
+            cached = null;
+        }
+
+        if (!cached || !isArray(cached.workspaces)) {
+            return null;
+        }
+
+        return { activeWorkspaceId: cached.activeWorkspaceId ?? null, dirty: cached.dirty === true, workspaces: cached.workspaces.map(readWorkspace).filter(Boolean) };
+    }
+
+    #apply(list, activeWorkspaceId) {
+        this._workspaces = list.map((raw) => new Workspace(raw, this));
+
+        const active = this._workspaces.find((ws) => ws.id === activeWorkspaceId) ?? this._workspaces.find((ws) => ws.isDefault) ?? this._workspaces[0];
+        this.activeWorkspaceId = active?.id ?? null;
+    }
+
+    #resetPending() {
+        cancel(this.#syncTimer);
+        this.#syncTimer = null;
+        this.#ops = [];
+        this.#dirtyTabs = new Set();
+        this.#activatePending = false;
+    }
+
+    async #restore() {
+        const cached = this.#readCache();
+        if (cached && !this.isRestored) {
+            this.#apply(cached.workspaces, cached.activeWorkspaceId);
+        }
+
+        this.isRestored = true;
+        this.#needsAdopt = true;
+        this.#adoptCurrentRoute();
+
+        let serverList;
+        try {
+            serverList = readWorkspaceList(await this.fetch.get('workspaces', {}, { rawError: true }));
+        } catch (_) {
+            this.serverAvailable = false;
+            this.#writeCache();
+            return;
+        }
+
+        this.serverAvailable = true;
+
+        const localWins = cached?.dirty === true || (serverList.length === 0 && this._workspaces.length > 0);
+        if (localWins) {
+            await this.#pushAll(serverList);
+            return;
+        }
+
+        const serverActive = serverList.find((ws) => ws.isActive);
+        this.#resetPending();
+        this.#apply(serverList, serverActive?.id ?? this.activeWorkspaceId);
+        this.#needsAdopt = true;
+        this.#adoptCurrentRoute();
+        this.#writeCache();
+        if (this.#hasPending()) {
+            this.#syncTimer = debounce(this, this.flush, this.syncDelay);
+        }
+    }
+
+    /**
+     * Make the server match local state: create, rename, replace tabs, delete
+     * the workspaces it has that we don't, and activate ours.
+     */
+    async #pushAll(serverList) {
+        this.#resetPending();
+
+        const serverIds = new Set(serverList.map((ws) => ws.id));
+        const serverDefault = serverList.find((ws) => ws.isDefault);
+
+        for (const ws of this._workspaces) {
+            if (!serverIds.has(ws.id)) {
+                if (ws.isDefault && serverDefault && !this._workspaces.some((open) => open.id === serverDefault.id)) {
+                    this.#remap(ws, serverDefault.id);
+                    this.#ops.push({ type: 'rename', ws });
+                } else {
+                    this.#ops.push({ type: 'create', ws });
+                }
+            } else if (serverList.find((remote) => remote.id === ws.id).name !== ws.name) {
+                this.#ops.push({ type: 'rename', ws });
+            }
+
+            this.#dirtyTabs.add(ws);
+        }
+
+        const localIds = new Set(this._workspaces.map((ws) => ws.id));
+        for (const remote of serverList) {
+            if (!localIds.has(remote.id) && !remote.isDefault) {
+                this.#ops.push({ type: 'delete', ws: { id: remote.id } });
+            }
+        }
+
+        this.#activatePending = true;
+        this.#writeCache();
+        await this.flush();
+    }
+
+    #remap(ws, id) {
+        if (this.activeWorkspaceId === ws.id) {
+            this.activeWorkspaceId = id;
+        }
+        ws.id = id;
+    }
+
+    async #sync() {
+        try {
+            while (this.#ops.length) {
+                const op = this.#ops[0];
+                await this.#runOp(op);
+                this.#ops.shift();
+            }
+
+            for (const ws of [...this.#dirtyTabs]) {
+                this.#dirtyTabs.delete(ws);
+                if (!this._workspaces.includes(ws) || isLocalId(ws.id)) {
+                    continue;
+                }
+
+                // The server requires a url on every tab.
+                const tabs = ws.tabs.filter((tab) => tab.url).map(serializeTabForServer);
+                try {
+                    await this.fetch.put(`workspaces/${ws.id}/tabs`, { tabs, active_tab_id: tabs.some((tab) => tab.id === ws.activeTabId) ? ws.activeTabId : null }, { rawError: true });
+                } catch (error) {
+                    this.#dirtyTabs.add(ws);
+                    throw error;
+                }
+            }
+
+            const active = this.activeWorkspace;
+            if (this.#activatePending && active && !isLocalId(active.id)) {
+                this.#activatePending = false;
+                await this.fetch.patch(`workspaces/${active.id}/activate`, {}, { rawError: true });
+            }
+        } catch (error) {
+            this.trigger('sync.failed', error);
+        } finally {
+            this.#writeCache();
+        }
+    }
+
+    async #runOp({ type, ws }) {
+        if (type === 'create') {
+            if (!this._workspaces.includes(ws)) {
+                return;
+            }
+
+            const response = await this.fetch.post('workspaces', { name: ws.name, is_default: ws.isDefault }, { rawError: true });
+            const created = readWorkspace(response?.workspace ?? response);
+            if (created) {
+                this.#remap(ws, created.id);
+                this.#dirtyTabs.add(ws);
+            }
+            return;
+        }
+
+        if (isLocalId(ws.id)) {
+            return;
+        }
+
+        if (type === 'rename') {
+            if (this._workspaces.includes(ws)) {
+                await this.fetch.patch(`workspaces/${ws.id}`, { name: ws.name }, { rawError: true });
+            }
+            return;
+        }
+
+        await this.fetch.delete(`workspaces/${ws.id}`, {}, { rawError: true });
+    }
+}
