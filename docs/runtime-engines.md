@@ -76,7 +76,23 @@ The console checkout must have the engine installed. The tool writes `<out>/<nam
 - `requires.modules`: every host module the bundle imports or aliases. `requires.aliases` is the subset that comes from `define.alias()`. `requires.unresolved` lists names the build host didn't define either; Pallet has five such dangling references. Those can never be resolved and are never needed, so they are not checked.
 - `files`: the sha256 of every file
 
+The copied bundle loses `ember-intl/translations` when it has one. That module is the console's merged strings for every locale, and a console build that does not call `lib/dedupe-engine-intl` (below) puts a full copy of it, several megabytes, into each lazy engine's `engine-vendor.js`. The host always defines the module first and loader.js keeps the first definition, so the copy was never used. The engine's own strings travel in `translations.json`.
+
 The build refuses an engine that adds initializers to the host, because a runtime engine can't run them. It also leaves out an `app/` file that compiled to another addon's module of the same name. Pallet 0.0.2 has seven of these (copies of storefront and starter files in its `app/`); shipping them would replace storefront's modules in a host that has storefront.
+
+## Keeping ember-intl out of engine bundles
+
+ember-engines leaves a shared addon out of a lazy engine when the engine's instance and the host's return the same `cacheKeyForTree`. ember-intl (6.3.2) overrides that key and derives it from the engine it sits in, so the two never match, and every lazy engine builds ember-intl's whole addon tree, the console's merged translations included, into its `engine-vendor.js`. In console 0.9.2 that was 7.7 MB in each of ten engines.
+
+A console calls the helper once in `ember-cli-build.js`, between `new EmberApp(…)` and `app.toTree()`:
+
+```js
+const dedupeEngineIntl = require('@fleetbase/ember-core/lib/dedupe-engine-intl');
+
+dedupeEngineIntl(app);
+```
+
+It stops every ember-intl instance under a lazy engine from building its `addon` and `public` trees, which the host provides, and keeps the `app` tree that re-exports the helpers and the service into the engine's namespace. The host's `vendor.js` does not change. A release cut from such a build needs `ember-intl/helpers/*`, `ember-intl/services/intl` and `ember-intl/-private/utils/missing-message` from the host, which every console defines.
 
 ## Compatibility and the version pin
 
