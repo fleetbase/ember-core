@@ -11,12 +11,18 @@ Copying `engines-dist/<name>/` into a console that was built without the engine 
 | Router mount | generated `app/router.js` | `runtime.mount` in `manifest.json` | wrap the generated router map's DSL callback and add `mount()` inside the existing `console` route (or before `catch` for root mounts). A second `Router.map()` that declares `console` again replaces that route's children, so it can't be used. |
 | Engine route map (`<name>/routes`) | host `vendor.js` | `routes.js` | evaluated before boot |
 | Engine `app/` tree re-exported as `@fleetbase/console/*` (models, adapters, components…) | host app bundle | `host-app.js` | evaluated before boot; a module is only defined when the host doesn't already define that name |
-| Engine config | `<meta name="<name>/config/environment">` | `runtime.config` | meta tag appended before boot |
+| Engine config | `<meta name="<name>/config/environment">` | `runtime.config` | meta tag appended before boot, and `<name>/config/environment` defined from the manifest entry's `config` and required, so the manifest decides the engine's config (see below) |
 | Asset-manifest bundle | `<meta name="@fleetbase/console/config/asset-manifest">` | `runtime.bundle` (paths relative to the release) | `assetLoader.pushManifest()` after `load-asset-manifest` |
 | `addon/extension.js` loader | `app/extensions/<route>.js` + `EXTENSION_LOADERS` | `extension.js` (standalone `<name>/extension`) | the extension manager falls back to a runtime loader |
 | Translations | merged into host `ember-intl/translations` | `translations.json` | `intl.addTranslations()` at instance boot |
 
 The engine's own copy of `ember-intl/translations` inside `engine-vendor.js` does nothing. loader.js ignores a `define()` of a module that has already been instantiated.
+
+### Engine config and instance settings
+
+A build-time engine reads values from the console build's environment in its `config/environment.js` (an analytics key, a price id). A release built for the registry has none of them, and they differ between instances. So the engine's config at runtime is the manifest entry's `config`, not the copy inside the bundle: the API sends what the engine was built with plus the settings its instance gives it (registry-bridge's `REGISTRY_RUNTIME_ENGINES_CONFIG`).
+
+The bundle defines `<name>/config/environment` twice when it loads: a reader of the meta tag in `engine.js`, then the built values in `config/environment-<hash>.js`, which used to win. `defineConfigModule()` defines the module from the manifest entry before boot and requires it, and loader.js then ignores both later definitions. The manifest is public and read before sign-in, so it must hold only values a browser may see.
 
 ## Boot sequence
 
