@@ -729,6 +729,33 @@ module('Unit | Service | workspace', function (hooks) {
             assert.strictEqual(service.activeTab, iam);
         });
 
+        test('openTab with leaveAt leaves the tab being left at that URL', async function (assert) {
+            const service = await this.boot();
+            this.go('/fleet-ops/operations/orders/o1');
+            const first = service.activeTab;
+            assert.strictEqual(first.url, '/fleet-ops/operations/orders/o1');
+
+            const tab = service.openTab('/fleet-ops/operations/orders/o1', { title: 'o1', leaveAt: '/fleet-ops/operations/orders' });
+            assert.notStrictEqual(tab, first, 'a new tab, though the old one was at that URL');
+            assert.strictEqual(service.activeTab, tab);
+            assert.strictEqual(first.url, '/fleet-ops/operations/orders');
+            assert.strictEqual(first.route, 'console.fleet-ops.operations.orders.index');
+            assert.deepEqual(this.router.transitions, [], 'already on the page: no transition');
+
+            service.focusTab(first.id);
+            assert.deepEqual(this.router.transitions, ['/fleet-ops/operations/orders'], 'going back lands on the list');
+        });
+
+        test('openTab ignores leaveAt in the background or when it is unknown', async function (assert) {
+            const service = await this.boot();
+            const first = service.activeTab;
+            service.openTab('/iam', { background: true, leaveAt: '/storefront' });
+            assert.strictEqual(first.url, '/fleet-ops');
+
+            service.openTab('/storefront', { leaveAt: 'console.broken' });
+            assert.strictEqual(first.url, '/fleet-ops', 'an unknown leaveAt changes nothing');
+        });
+
         test('openTab refuses bad input', async function (assert) {
             const service = await this.boot();
             assert.strictEqual(service.openTab(''), null);
@@ -1155,6 +1182,44 @@ module('Unit | Service | workspace', function (hooks) {
 
             assert.strictEqual(await service.unparkPanel('p2'), vehicle, 'the live definition reopens');
             assert.true(this.panels.isOpen('p2'));
+        });
+
+        test('a page parks as its URL and comes back by going there', async function (assert) {
+            const service = await this.boot();
+            const descriptor = service.parkPanel({ id: 'sheet:o1', title: 'o1', url: '/fleet-ops/operations/orders/o1' });
+            assert.deepEqual(descriptor, { id: 'sheet:o1', title: 'o1', size: null, activeTab: null, resource: null, restore: null, url: '/fleet-ops/operations/orders/o1' });
+            assert.deepEqual(this.cached().workspaces[0].tabs[0].parked, [descriptor], 'the URL is saved');
+            assert.false(this.panels.isParked('sheet:o1'), 'nothing went to the panel stack');
+
+            assert.strictEqual(await service.unparkPanel('sheet:o1'), descriptor);
+            assert.deepEqual(this.router.transitions, ['/fleet-ops/operations/orders/o1']);
+            assert.deepEqual(service.activeTab.parked, []);
+            assert.strictEqual(this.panels.overlays.length, 0, 'no overlay opened');
+        });
+
+        test('a parked page survives a reload', async function (assert) {
+            this.cache.set(CACHE_KEY, {
+                activeWorkspaceId: 'w1',
+                workspaces: [
+                    {
+                        id: 'w1',
+                        isDefault: true,
+                        activeTabId: 'a',
+                        tabs: [tabJSON('a', '/fleet-ops', { parked: [{ id: 'sheet:o1', title: 'o1', url: '/fleet-ops/operations/orders/o1' }] })],
+                    },
+                ],
+            });
+            this.fetch.getError = new Error('offline');
+            const service = await this.boot();
+            assert.strictEqual(service.activeTab.parked[0].url, '/fleet-ops/operations/orders/o1');
+            await service.unparkPanel('sheet:o1');
+            assert.deepEqual(this.router.transitions.slice(-1), ['/fleet-ops/operations/orders/o1']);
+        });
+
+        test('only a path is kept as a URL', async function (assert) {
+            const service = await this.boot();
+            assert.false('url' in service.parkPanel({ id: 'a', url: 'https://evil.test/x' }));
+            assert.false('url' in service.parkPanel({ id: 'b', url: 42 }));
         });
 
         test('unparking a panel on another tab focuses that tab', async function (assert) {

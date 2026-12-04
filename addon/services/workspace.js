@@ -428,13 +428,23 @@ export default class WorkspaceService extends Service.extend(Evented) {
      * @param {Object} [options.query] Query params
      * @param {String} [options.title] Title until the page sets its crumbs
      * @param {Boolean} [options.background] Add without focusing
+     * @param {String} [options.leaveAt] A URL for the tab being left to keep instead of the
+     *   current one: moving a record sheet into its own tab leaves its list behind
      * @returns {WorkspaceTab|null}
      */
-    openTab(routeOrUrl, { models = [], query = {}, title, background = false } = {}) {
+    openTab(routeOrUrl, { models = [], query = {}, title, background = false, leaveAt } = {}) {
         const ws = this.#ensureWorkspace();
         const location = this.#locate(routeOrUrl, models, query);
         if (!location) {
             return null;
+        }
+
+        // Done before looking for a tab at this URL: the tab being left may be it.
+        if (!background && typeof leaveAt === 'string' && ws.activeTab) {
+            const left = this.#locate(leaveAt);
+            if (left && left.url !== location.url) {
+                Object.assign(ws.activeTab, left);
+            }
         }
 
         const existing = ws.tabs.find((tab) => tab.url === location.url);
@@ -1136,6 +1146,11 @@ export default class WorkspaceService extends Service.extend(Evented) {
             restore: overlay.restore && typeof overlay.restore === 'object' ? { ...overlay.restore } : null,
         };
 
+        // A record sheet that is a page of its own (a details route) parks as its URL.
+        if (typeof overlay.url === 'string' && overlay.url.startsWith('/')) {
+            descriptor.url = overlay.url;
+        }
+
         if (auto) {
             descriptor.auto = true;
         }
@@ -1145,6 +1160,19 @@ export default class WorkspaceService extends Service.extend(Evented) {
 
     async #reopen(descriptor) {
         const panels = this.#panels;
+
+        // A parked page comes back by going to its URL.
+        if (descriptor.url && !panels?.isParked?.(descriptor.id)) {
+            this.#liveOverlays.delete(descriptor.id);
+            try {
+                const transition = this.router.transitionTo(descriptor.url);
+                transition?.catch?.(() => {});
+            } catch (_) {
+                return null;
+            }
+            return descriptor;
+        }
+
         if (!panels) {
             return null;
         }
