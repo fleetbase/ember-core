@@ -389,7 +389,9 @@ export default class WorkspaceService extends Service.extend(Evented) {
 
     /**
      * The live title of a tab: the context bar's last crumb while the tab is
-     * active and its route has settled, else null.
+     * active and its route has settled, else null. A crumb can name the tab
+     * differently from its own label with `tabTitle` (a view crumb "Map" titles
+     * its tab "Orders · Map").
      *
      * @method liveTitleFor
      * @param {WorkspaceTab} tab
@@ -401,7 +403,12 @@ export default class WorkspaceService extends Service.extend(Evented) {
         }
 
         const crumbs = this.contextBar?.crumbs;
-        return isArray(crumbs) && crumbs.length ? (crumbs[crumbs.length - 1]?.label ?? null) : null;
+        if (!isArray(crumbs) || !crumbs.length) {
+            return null;
+        }
+
+        const last = crumbs[crumbs.length - 1];
+        return last?.tabTitle || last?.label || null;
     }
 
     // ============================================================================
