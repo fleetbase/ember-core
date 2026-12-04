@@ -18,6 +18,10 @@ import {
     Workspace,
     readWorkspace,
     readWorkspaceList,
+    normalizeSplit,
+    DEFAULT_SPLIT_RATIO,
+    SPLIT_RATIO_LIMITS,
+    SPLIT_FOCUS,
 } from '@fleetbase/ember-core/services/workspace';
 
 /**
@@ -331,6 +335,7 @@ module('Unit | Service | workspace', function (hooks) {
                 pinned: true,
                 parked: [],
                 scroll: { top: 0, left: 0 },
+                split: null,
                 openedAt: 5,
             });
         });
@@ -1453,6 +1458,134 @@ module('Unit | Service | workspace', function (hooks) {
             service.destroy();
             await settled();
             assert.deepEqual(this.panels.overlays, [], 'nothing reopened');
+        });
+    });
+
+    module('split view', function () {
+        test('normalizeSplit keeps a path split and clamps its ratio', function (assert) {
+            assert.strictEqual(DEFAULT_SPLIT_RATIO, 0.6);
+            assert.deepEqual(SPLIT_RATIO_LIMITS, { min: 0.25, max: 0.75 });
+            assert.deepEqual(SPLIT_FOCUS, ['main', 'split']);
+            assert.strictEqual(normalizeSplit(null), null);
+            assert.strictEqual(normalizeSplit('x'), null);
+            assert.strictEqual(normalizeSplit({ url: 'fleet-ops' }), null, 'not a path');
+            assert.strictEqual(normalizeSplit({ url: '//evil.example' }), null, 'protocol-relative');
+            assert.deepEqual(normalizeSplit({ url: '/a' }), { url: '/a', title: null, ratio: 0.6, focus: 'main' });
+            assert.deepEqual(normalizeSplit({ url: '/a', title: 'A', ratio: 0.9, focus: 'split' }), { url: '/a', title: 'A', ratio: 0.75, focus: 'split' });
+            assert.strictEqual(normalizeSplit({ url: '/a', ratio: 0.1 }).ratio, 0.25);
+            assert.strictEqual(normalizeSplit({ url: '/a', ratio: 'x' }).ratio, 0.6);
+            assert.strictEqual(normalizeSplit({ url: '/a', ratio: 0.456 }).ratio, 0.46, 'two decimals');
+            assert.strictEqual(normalizeSplit({ url: '/a', title: '', focus: 'nope' }).focus, 'main');
+        });
+
+        test('a tab reads, copies and serializes its split', function (assert) {
+            const tab = new WorkspaceTab({ url: '/a', split: { url: '/b', title: 'B', ratio: 0.5 } });
+            assert.deepEqual(tab.split, { url: '/b', title: 'B', ratio: 0.5, focus: 'main' });
+            const json = tab.toJSON();
+            assert.deepEqual(json.split, tab.split);
+            assert.notStrictEqual(json.split, tab.split, 'a copy');
+            assert.deepEqual(serializeTabForServer(tab).split, tab.split);
+            assert.strictEqual(new WorkspaceTab({ url: '/a' }).toJSON().split, null);
+        });
+
+        test('openSplit shows a page beside the active tab', async function (assert) {
+            const service = await this.boot();
+            const opened = [];
+            service.on('split.opened', (tab) => opened.push(tab));
+
+            const split = service.openSplit('/iam', { title: 'IAM' });
+            assert.deepEqual(split, { url: '/iam', title: 'IAM', ratio: 0.6, focus: 'split' });
+            assert.strictEqual(service.activeTab.split, split);
+            assert.deepEqual(opened, [service.activeTab]);
+            assert.deepEqual(this.router.transitions, [], 'the tab stays on its page');
+            assert.deepEqual(this.cached().workspaces[0].tabs[0].split, split, 'cached at once');
+
+            service.updateSplit({ ratio: 0.4 });
+            assert.strictEqual(service.openSplit('/storefront').ratio, 0.4, 'replacing a split keeps its ratio');
+            assert.strictEqual(service.activeTab.split.title, null);
+        });
+
+        test('openSplit refuses without an active tab or a path', async function (assert) {
+            const service = this.owner.lookup('service:workspace');
+            assert.strictEqual(service.openSplit('/iam'), null, 'no tab yet');
+            await this.boot();
+            assert.strictEqual(service.openSplit('iam'), null);
+            assert.strictEqual(service.openSplit(null), null);
+            assert.strictEqual(service.activeTab.split, null);
+        });
+
+        test('updateSplit changes known keys and ignores the rest', async function (assert) {
+            const service = await this.boot();
+            assert.strictEqual(service.updateSplit({ ratio: 0.5 }), null, 'no split yet');
+
+            service.openSplit('/iam');
+            const before = service.activeTab.split;
+            assert.strictEqual(service.updateSplit({ nope: 1, url: 'relative' }), before, 'nothing changed: same object');
+
+            const after = service.updateSplit({ url: '/iam/users', title: 'Users', ratio: 0.3, focus: 'main' });
+            assert.deepEqual(after, { url: '/iam/users', title: 'Users', ratio: 0.3, focus: 'main' });
+            assert.strictEqual(service.updateSplit({ ratio: 2 }).ratio, 0.75);
+            assert.strictEqual(service.updateSplit({ title: null }).title, null);
+        });
+
+        test('closeSplit drops the split', async function (assert) {
+            const service = await this.boot();
+            const closed = [];
+            service.on('split.closed', (tab) => closed.push(tab));
+            assert.false(service.closeSplit(), 'nothing to close');
+
+            service.openSplit('/iam');
+            assert.true(service.closeSplit());
+            assert.strictEqual(service.activeTab.split, null);
+            assert.deepEqual(closed, [service.activeTab]);
+        });
+
+        test('each tab keeps its own split', async function (assert) {
+            const service = await this.boot();
+            const first = service.activeTab;
+            service.openSplit('/iam');
+            const second = service.openTab('/storefront');
+            this.go('/storefront');
+            assert.strictEqual(second.split, null);
+            service.focusTab(first.id);
+            assert.strictEqual(service.activeTab.split.url, '/iam');
+        });
+
+        test('swapSplit trades the pages and moves the focus with them', async function (assert) {
+            const service = await this.boot();
+            assert.strictEqual(service.swapSplit(), null, 'no split');
+
+            this.contextBar.crumbs = [{ label: 'Fleet-Ops' }];
+            service.openSplit('/iam', { title: 'IAM', ratio: 0.55 });
+            const tab = service.activeTab;
+
+            const swapped = service.swapSplit();
+            assert.deepEqual(swapped, { url: '/fleet-ops', title: 'Fleet-Ops', ratio: 0.55, focus: 'main' });
+            assert.deepEqual(this.router.transitions, ['/iam']);
+            assert.strictEqual(tab.url, '/iam', 'the tab follows the router');
+            assert.strictEqual(tab.savedTitle, 'IAM');
+
+            service.updateSplit({ title: null });
+            service.swapSplit();
+            assert.strictEqual(tab.savedTitle, 'IAM', 'an untitled split leaves the saved title');
+            assert.strictEqual(tab.split.focus, 'split');
+        });
+
+        test('openSplitAsTab moves the split page into its own tab', async function (assert) {
+            const service = await this.boot();
+            assert.strictEqual(service.openSplitAsTab(), null);
+
+            const first = service.activeTab;
+            service.openSplit('/iam', { title: 'IAM' });
+            const tab = service.openSplitAsTab();
+            assert.strictEqual(first.split, null);
+            assert.strictEqual(tab.url, '/iam');
+            assert.strictEqual(tab.savedTitle, 'IAM');
+            assert.strictEqual(service.activeTab, tab);
+
+            service.focusTab(first.id);
+            service.openSplit('/storefront');
+            assert.strictEqual(service.openSplitAsTab().url, '/storefront', 'an untitled split opens too');
         });
     });
 });

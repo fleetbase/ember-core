@@ -92,6 +92,56 @@ export function serializeTabForServer(tab) {
     return { ...rest, title: typeof title === 'string' ? title.slice(0, 255) : title, status: status ? { tone: status } : null };
 }
 
+/**
+ * Narrowest and widest share of the width the main pane of a split may take.
+ *
+ * @type {{min: Number, max: Number}}
+ */
+export const SPLIT_RATIO_LIMITS = { min: 0.25, max: 0.75 };
+
+/**
+ * The main pane's share of the width when a split opens (C2: 60 / 40).
+ *
+ * @type {Number}
+ */
+export const DEFAULT_SPLIT_RATIO = 0.6;
+
+/** Which pane of a split has the focus: the tab's own page or the split page. */
+export const SPLIT_FOCUS = ['main', 'split'];
+
+function isPath(url) {
+    return typeof url === 'string' && url.startsWith('/') && !url.startsWith('//');
+}
+
+function clampRatio(ratio) {
+    const value = Number(ratio);
+    if (!Number.isFinite(value) || value <= 0) {
+        return DEFAULT_SPLIT_RATIO;
+    }
+
+    return Math.min(SPLIT_RATIO_LIMITS.max, Math.max(SPLIT_RATIO_LIMITS.min, Math.round(value * 100) / 100));
+}
+
+/**
+ * A tab's split view (C2): a second page shown beside the tab's own,
+ * `{ url, title, ratio, focus }`, or null for anything without a path URL.
+ *
+ * @param {Object} split
+ * @returns {{url: String, title: String|null, ratio: Number, focus: String}|null}
+ */
+export function normalizeSplit(split) {
+    if (!split || typeof split !== 'object' || !isPath(split.url)) {
+        return null;
+    }
+
+    return {
+        url: split.url,
+        title: typeof split.title === 'string' && split.title ? split.title : null,
+        ratio: clampRatio(split.ratio),
+        focus: SPLIT_FOCUS.includes(split.focus) ? split.focus : 'main',
+    };
+}
+
 function normalizeScroll(scroll) {
     if (!scroll || typeof scroll !== 'object') {
         return { top: 0, left: 0 };
@@ -141,6 +191,7 @@ export class WorkspaceTab {
     @tracked pinned;
     @tracked parked;
     @tracked scroll;
+    @tracked split;
 
     #service;
 
@@ -159,6 +210,7 @@ export class WorkspaceTab {
         this.pinned = attrs.pinned === true;
         this.parked = isArray(attrs.parked) ? attrs.parked.filter((panel) => panel && typeof panel.id === 'string') : [];
         this.scroll = normalizeScroll(attrs.scroll);
+        this.split = normalizeSplit(attrs.split);
         // The server does not keep openedAt; tabs read from it are ordered by position.
         this.openedAt = Number(attrs.openedAt) || Number(attrs.position) || Date.now();
     }
@@ -182,6 +234,7 @@ export class WorkspaceTab {
             pinned: this.pinned,
             parked: this.parked.map((panel) => ({ ...panel })),
             scroll: { ...this.scroll },
+            split: this.split ? { ...this.split } : null,
             openedAt: this.openedAt,
         };
     }
@@ -270,7 +323,7 @@ export function readWorkspaceList(response) {
  *
  * Events (Evented): `tab.opened`, `tab.closed`, `tab.evicted` (tab, workspace),
  * `tab.limit` (workspace), `workspace.switched`, `panel.parked`,
- * `panel.unparked`, `sync.failed` (error).
+ * `panel.unparked`, `split.opened`, `split.closed` (tab), `sync.failed` (error).
  *
  * The console calls `restore()` once the current user is loaded.
  *
@@ -622,6 +675,129 @@ export default class WorkspaceService extends Service.extend(Evented) {
      */
     focusPrev() {
         return this.#focusOffset(-1);
+    }
+
+    // ============================================================================
+    // Split view (C2)
+    // ============================================================================
+
+    /**
+     * Show a second page beside the active tab's own: the tab keeps it as
+     * `tab.split` until it closes. Opening a split on a tab that has one
+     * replaces its page and keeps its ratio. The split page takes the focus.
+     *
+     * @method openSplit
+     * @param {String} url A path, e.g. '/fleet-ops/scheduler'
+     * @param {Object} [options]
+     * @param {String} [options.title] Title until the page sets its crumbs
+     * @param {Number} [options.ratio] The tab's own page's share of the width
+     * @returns {Object|null} The split, or null without an active tab or a path
+     */
+    openSplit(url, { title, ratio } = {}) {
+        const tab = this.activeTab;
+        if (!tab || !isPath(url)) {
+            return null;
+        }
+
+        tab.split = normalizeSplit({ url, title, ratio: ratio ?? tab.split?.ratio, focus: 'split' });
+        this.trigger('split.opened', tab);
+        this.#changed(this.activeWorkspace);
+        return tab.split;
+    }
+
+    /**
+     * Close the active tab's split; its own page takes the whole canvas again.
+     *
+     * @method closeSplit
+     * @returns {Boolean} Whether a split closed
+     */
+    closeSplit() {
+        const tab = this.activeTab;
+        if (!tab?.split) {
+            return false;
+        }
+
+        tab.split = null;
+        this.trigger('split.closed', tab);
+        this.#changed(this.activeWorkspace);
+        return true;
+    }
+
+    /**
+     * Change the active tab's split: `url` and `title` as its page moves,
+     * `ratio` as the divider is dragged, `focus` ('main' or 'split').
+     * Unknown keys and a URL that is not a path are ignored.
+     *
+     * @method updateSplit
+     * @param {Object} changes `{ url, title, ratio, focus }`
+     * @returns {Object|null} The split, or null when the tab has none
+     */
+    updateSplit(changes = {}) {
+        const tab = this.activeTab;
+        if (!tab?.split) {
+            return null;
+        }
+
+        const next = { ...tab.split };
+        if (isPath(changes.url)) next.url = changes.url;
+        if ('title' in changes) next.title = changes.title;
+        if ('ratio' in changes) next.ratio = changes.ratio;
+        if ('focus' in changes) next.focus = changes.focus;
+
+        const split = normalizeSplit(next);
+        if (JSON.stringify(split) === JSON.stringify(tab.split)) {
+            return tab.split;
+        }
+
+        tab.split = split;
+        this.#changed(this.activeWorkspace);
+        return tab.split;
+    }
+
+    /**
+     * Swap the panes: the split page becomes the tab's own (the router goes
+     * there) and the tab's page moves into the split. The focus follows the
+     * page it was on.
+     *
+     * @method swapSplit
+     * @returns {Object|null} The split after the swap
+     */
+    swapSplit() {
+        const tab = this.activeTab;
+        const split = tab?.split;
+        if (!split || !tab.url) {
+            return null;
+        }
+
+        tab.split = normalizeSplit({
+            url: tab.url,
+            title: tab.title,
+            ratio: split.ratio,
+            focus: split.focus === 'split' ? 'main' : 'split',
+        });
+        if (split.title) {
+            tab.savedTitle = split.title;
+        }
+
+        this.#changed(this.activeWorkspace);
+        this.router.transitionTo(split.url);
+        return tab.split;
+    }
+
+    /**
+     * Move the split page into a tab of its own and close the split.
+     *
+     * @method openSplitAsTab
+     * @returns {WorkspaceTab|null} The tab, or null when nothing opened
+     */
+    openSplitAsTab() {
+        const split = this.activeTab?.split;
+        if (!split) {
+            return null;
+        }
+
+        this.closeSplit();
+        return this.openTab(split.url, { title: split.title ?? undefined });
     }
 
     // ============================================================================
