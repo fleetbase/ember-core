@@ -494,6 +494,81 @@ module('Unit | Service | workspace', function (hooks) {
             assert.strictEqual(this.fetch.of('put').length, 1, 'the new tab syncs');
         });
 
+        module('a record link (board I)', function (hooks) {
+            const LIST = 'console.fleet-ops.management.drivers.index';
+            const RECORD = `${LIST}.details`;
+            const listTab = (id, extra = {}) => tabJSON(id, '/fleet-ops/management/drivers', { route: LIST, ...extra });
+
+            hooks.beforeEach(function () {
+                this.router.currentRouteName = RECORD;
+                this.router.currentURL = '/fleet-ops/management/drivers/d1';
+                this.router.currentRoute = routeInfo(RECORD, { public_id: 'd1' });
+                this.router.routes['/fleet-ops/management/drivers'] = { name: LIST };
+            });
+
+            test('opens in the window on its list, restored, without a second window', async function (assert) {
+                const iam = tabJSON('a', '/iam', { route: 'console.iam.index' });
+                this.fetch.getResponse = [
+                    serverWorkspace('w1', 'Main', [iam, listTab('b', { window: { zone: 'left-two-thirds', minimized: true } })], { is_default: true, is_active: true }),
+                ];
+                const service = await this.boot();
+
+                assert.strictEqual(service.tabs.length, 2, 'no new window');
+                assert.strictEqual(service.activeTab.id, 'b');
+                assert.strictEqual(service.activeTab.url, '/fleet-ops/management/drivers/d1', 'the record over its list');
+                assert.deepEqual(service.activeTab.window, { zone: 'left-two-thirds', minimized: false }, 'restored where it was');
+            });
+
+            test('focuses the window that has it popped out, back on its list', async function (assert) {
+                const tab = listTab('b', { split: { url: '/fleet-ops/management/drivers/d1', title: 'Mira', ratio: 0.6, focus: 'split' } });
+                this.fetch.getResponse = [serverWorkspace('w1', 'Main', [tabJSON('a', '/iam', { route: 'console.iam.index' }), tab], { is_default: true, is_active: true })];
+                const service = await this.boot();
+
+                assert.strictEqual(service.tabs.length, 2);
+                assert.strictEqual(service.activeTab.id, 'b');
+                assert.deepEqual(this.router.transitions.slice(-1), ['/fleet-ops/management/drivers']);
+                assert.strictEqual(service.activeTab.url, '/fleet-ops/management/drivers');
+                assert.strictEqual(service.activeTab.split.url, '/fleet-ops/management/drivers/d1');
+            });
+
+            test('else a new window on the left half', async function (assert) {
+                this.fetch.getResponse = [serverWorkspace('w1', 'Main', [tabJSON('a', '/iam', { route: 'console.iam.index' })], { is_default: true, is_active: true })];
+                const service = await this.boot();
+
+                assert.strictEqual(service.tabs.length, 2);
+                assert.strictEqual(service.activeTab.url, '/fleet-ops/management/drivers/d1');
+                assert.deepEqual(service.activeTab.window, { zone: 'left-half', minimized: false });
+            });
+
+            test('else a new window where its list was last snapped, in any workspace', async function (assert) {
+                this.fetch.getResponse = [
+                    serverWorkspace('w1', 'Main', [tabJSON('a', '/iam', { route: 'console.iam.index' })], { is_default: true, is_active: true }),
+                    serverWorkspace('w2', 'Ops', [listTab('z', { window: { zone: 'right-third', minimized: false } })]),
+                ];
+                const service = await this.boot();
+
+                assert.strictEqual(service.activeWorkspace.id, 'w1');
+                assert.strictEqual(service.activeTab.url, '/fleet-ops/management/drivers/d1');
+                assert.strictEqual(service.activeTab.window.zone, 'right-third');
+            });
+
+            test('a list that filled the screen opens its record filling it too', async function (assert) {
+                this.fetch.getResponse = [
+                    serverWorkspace('w1', 'Main', [tabJSON('a', '/iam', { route: 'console.iam.index' })], { is_default: true, is_active: true }),
+                    serverWorkspace('w2', 'Ops', [listTab('z')]),
+                ];
+                const service = await this.boot();
+                assert.strictEqual(service.activeTab.window.zone, null);
+            });
+        });
+
+        test('a page that is no record opens a new window filling the screen', async function (assert) {
+            this.fetch.getResponse = [serverWorkspace('w1', 'Main', [tabJSON('a', '/iam')], { is_default: true, is_active: true })];
+            const service = await this.boot();
+            assert.strictEqual(service.activeTab.url, '/fleet-ops');
+            assert.strictEqual(service.activeTab.window.zone, null);
+        });
+
         test('restoring before the first transition adopts the page instead of overwriting the saved tab', async function (assert) {
             this.cache.set(CACHE_KEY, { workspaces: [{ id: 'w1', isDefault: true, activeTabId: 'a', tabs: [tabJSON('a', '/fleet-ops')] }] });
             this.fetch.getError = new Error('offline');
