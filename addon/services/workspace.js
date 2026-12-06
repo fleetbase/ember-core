@@ -1191,6 +1191,12 @@ export default class WorkspaceService extends Service.extend(Evented) {
      * Make the current page the active tab: an existing tab at this URL, else a
      * new one. Runs at boot (the loaded URL may be a deep link, so it must not
      * overwrite the saved active tab) and whenever there is no active tab.
+     *
+     * A record's link (board I) opens where the record lives, without a second
+     * window for it: a window that has it popped out beside its list is
+     * focused, its own window back on the list (7); else the window on its
+     * list is restored and shows it over the list (2); else a new window opens
+     * where that list's window was last snapped, or on the left half (3).
      */
     #adoptCurrentRoute() {
         if (!isTrackedRoute(this.router.currentRouteName)) {
@@ -1202,9 +1208,26 @@ export default class WorkspaceService extends Service.extend(Evented) {
         let tab = ws.tabs.find((open) => open.url === location.url);
 
         if (!tab) {
+            const poppedOut = ws.tabs.find((open) => open.split?.url === location.url && open.url);
+            if (poppedOut) {
+                return this.#adoptRecord(ws, poppedOut, () => this.router.transitionTo(poppedOut.url));
+            }
+
+            const list = this.#listTabOf(ws.tabs, location);
+            if (list) {
+                return this.#adoptRecord(ws, list, () => Object.assign(list, location, this.#moduleFor(location.route, list)));
+            }
+        }
+
+        if (!tab) {
             tab = this.#addTab(ws, location);
             if (!tab) {
                 return null;
+            }
+
+            if (location.models.length) {
+                const zone = this.#lastZoneOf(location);
+                tab.window = normalizeWindow({ zone: zone === undefined ? 'left-half' : zone });
             }
         }
 
@@ -1217,6 +1240,54 @@ export default class WorkspaceService extends Service.extend(Evented) {
         this.#arrive(tab);
         this.#changed(ws);
         return tab;
+    }
+
+    /** Focus `tab` for a record's link and `show` the record there. */
+    #adoptRecord(ws, tab, show) {
+        if (tab.window.minimized) {
+            tab.window = { ...tab.window, minimized: false };
+            this.trigger('window.restored', tab);
+        }
+
+        show();
+        if (ws.activeTabId !== tab.id) {
+            ws.activeTabId = tab.id;
+            this.#activatePending = true;
+        }
+
+        this.#needsAdopt = false;
+        this.#arrive(tab);
+        this.#changed(ws);
+        return tab;
+    }
+
+    /**
+     * The tab on the list a record's page belongs to: the one whose route the
+     * record's route is under, as `…drivers.index.details` is under
+     * `…drivers.index`. The nearest such list wins. Only for a record (a page with models).
+     */
+    #listTabOf(tabs, location) {
+        if (!location.models.length || !location.route) {
+            return null;
+        }
+
+        let best = null;
+        for (const open of tabs) {
+            if (open.route && location.route.startsWith(`${open.route}.`) && (!best || open.route.length > best.route.length)) {
+                best = open;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Where a window on this record's list was last snapped, in any workspace:
+     * its zone, null when it filled the area, undefined when there is none.
+     */
+    #lastZoneOf(location) {
+        const tabs = this.workspaces.flatMap((workspace) => workspace.tabs ?? []);
+        const list = this.#listTabOf(tabs, location);
+        return list ? (list.window?.zone ?? null) : undefined;
     }
 
     #locate(routeOrUrl, models, query) {
