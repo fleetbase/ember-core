@@ -495,8 +495,8 @@ module('Unit | Service | workspace', function (hooks) {
         });
 
         module('a record link (board I)', function (hooks) {
-            const LIST = 'console.fleet-ops.management.drivers.index';
-            const RECORD = `${LIST}.details`;
+            const LIST = 'console.fleet-ops.management.drivers.index.index';
+            const RECORD = 'console.fleet-ops.management.drivers.index.details.index';
             const listTab = (id, extra = {}) => tabJSON(id, '/fleet-ops/management/drivers', { route: LIST, ...extra });
 
             hooks.beforeEach(function () {
@@ -504,6 +504,7 @@ module('Unit | Service | workspace', function (hooks) {
                 this.router.currentURL = '/fleet-ops/management/drivers/d1';
                 this.router.currentRoute = routeInfo(RECORD, { public_id: 'd1' });
                 this.router.routes['/fleet-ops/management/drivers'] = { name: LIST };
+                this.router.routes['/fleet-ops/management/drivers/d2'] = { name: RECORD, params: { public_id: 'd2' } };
             });
 
             test('opens in the window on its list, restored, without a second window', async function (assert) {
@@ -529,6 +530,17 @@ module('Unit | Service | workspace', function (hooks) {
                 assert.deepEqual(this.router.transitions.slice(-1), ['/fleet-ops/management/drivers']);
                 assert.strictEqual(service.activeTab.url, '/fleet-ops/management/drivers');
                 assert.strictEqual(service.activeTab.split.url, '/fleet-ops/management/drivers/d1');
+            });
+
+            test('a window on another record of the list takes it too; a map of another list does not', async function (assert) {
+                const other = tabJSON('b', '/fleet-ops/management/drivers/d2', { route: RECORD });
+                const map = tabJSON('m', '/fleet-ops', { route: 'console.fleet-ops.operations.orders.index.index' });
+                this.fetch.getResponse = [serverWorkspace('w1', 'Main', [map, other], { is_default: true, is_active: true })];
+                const service = await this.boot();
+
+                assert.strictEqual(service.tabs.length, 2);
+                assert.strictEqual(service.activeTab.id, 'b');
+                assert.strictEqual(service.activeTab.url, '/fleet-ops/management/drivers/d1');
             });
 
             test('else a new window on the left half', async function (assert) {
