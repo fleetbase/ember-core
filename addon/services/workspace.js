@@ -142,6 +142,40 @@ export function normalizeSplit(split) {
     };
 }
 
+/**
+ * Where a window sits when snapped (D): halves, thirds, two thirds and quarters
+ * of the content area. A window with no zone fills it.
+ *
+ * @type {String[]}
+ */
+export const WINDOW_ZONES = [
+    'left-half',
+    'right-half',
+    'left-third',
+    'center-third',
+    'right-third',
+    'left-two-thirds',
+    'right-two-thirds',
+    'top-left',
+    'top-right',
+    'bottom-left',
+    'bottom-right',
+];
+
+/**
+ * A tab's window: `{ zone, minimized }`. An unknown zone fills the content area.
+ *
+ * @param {Object} state
+ * @returns {{zone: String|null, minimized: Boolean}}
+ */
+export function normalizeWindow(state) {
+    if (!state || typeof state !== 'object') {
+        return { zone: null, minimized: false };
+    }
+
+    return { zone: WINDOW_ZONES.includes(state.zone) ? state.zone : null, minimized: state.minimized === true };
+}
+
 function normalizeScroll(scroll) {
     if (!scroll || typeof scroll !== 'object') {
         return { top: 0, left: 0 };
@@ -192,6 +226,8 @@ export class WorkspaceTab {
     @tracked parked;
     @tracked scroll;
     @tracked split;
+    /** Its window (D): the snap zone and whether it is minimized to the taskbar. */
+    @tracked window;
 
     #service;
 
@@ -211,6 +247,7 @@ export class WorkspaceTab {
         this.parked = isArray(attrs.parked) ? attrs.parked.filter((panel) => panel && typeof panel.id === 'string') : [];
         this.scroll = normalizeScroll(attrs.scroll);
         this.split = normalizeSplit(attrs.split);
+        this.window = normalizeWindow(attrs.window);
         // The server does not keep openedAt; tabs read from it are ordered by position.
         this.openedAt = Number(attrs.openedAt) || Number(attrs.position) || Date.now();
     }
@@ -235,6 +272,7 @@ export class WorkspaceTab {
             parked: this.parked.map((panel) => ({ ...panel })),
             scroll: { ...this.scroll },
             split: this.split ? { ...this.split } : null,
+            window: { ...this.window },
             openedAt: this.openedAt,
         };
     }
@@ -323,7 +361,8 @@ export function readWorkspaceList(response) {
  *
  * Events (Evented): `tab.opened`, `tab.closed`, `tab.evicted` (tab, workspace),
  * `tab.limit` (workspace), `workspace.switched`, `panel.parked`,
- * `panel.unparked`, `split.opened`, `split.closed` (tab), `sync.failed` (error).
+ * `panel.unparked`, `split.opened`, `split.closed`, `window.minimized`,
+ * `window.restored`, `window.snapped` (tab), `sync.failed` (error).
  *
  * The console calls `restore()` once the current user is loaded.
  *
@@ -570,6 +609,12 @@ export default class WorkspaceService extends Service.extend(Evented) {
             return null;
         }
 
+        if (tab.window.minimized) {
+            tab.window = { ...tab.window, minimized: false };
+            this.trigger('window.restored', tab);
+            this.#changed(ws);
+        }
+
         if (ws.activeTabId === id) {
             return tab;
         }
@@ -675,6 +720,67 @@ export default class WorkspaceService extends Service.extend(Evented) {
      */
     focusPrev() {
         return this.#focusOffset(-1);
+    }
+
+    // ============================================================================
+    // Windows (D)
+    // ============================================================================
+
+    /**
+     * Minimize a tab's window to the taskbar. The page stays where it is, so
+     * the map behind it shows; focusing the tab, or going to another page in
+     * it, restores the window.
+     *
+     * @method minimizeTab
+     * @param {String} id Tab id
+     * @returns {Boolean} Whether the window was minimized
+     */
+    minimizeTab(id) {
+        const tab = this.getTab(id);
+        if (!tab || tab.window.minimized) {
+            return false;
+        }
+
+        tab.window = { ...tab.window, minimized: true };
+        this.trigger('window.minimized', tab);
+        this.#changed(this.activeWorkspace);
+        return true;
+    }
+
+    /**
+     * Bring a minimized window back and focus its tab.
+     *
+     * @method restoreTab
+     * @param {String} id Tab id
+     * @returns {WorkspaceTab|null}
+     */
+    restoreTab(id) {
+        return this.focusTab(id);
+    }
+
+    /**
+     * Snap a tab's window to a zone of the content area (`WINDOW_ZONES`), or
+     * fill the area with null. Snapping also restores a minimized window.
+     *
+     * @method snapTab
+     * @param {String} id Tab id
+     * @param {String|null} zone
+     * @returns {Object|null} The window, or null without such a tab
+     */
+    snapTab(id, zone) {
+        const tab = this.getTab(id);
+        if (!tab) {
+            return null;
+        }
+
+        const next = normalizeWindow({ zone, minimized: false });
+        if (next.zone !== tab.window.zone || tab.window.minimized) {
+            tab.window = next;
+            this.trigger('window.snapped', tab);
+            this.#changed(this.activeWorkspace);
+        }
+
+        return tab.window;
     }
 
     // ============================================================================
@@ -1054,7 +1160,13 @@ export default class WorkspaceService extends Service.extend(Evented) {
             return;
         }
 
-        Object.assign(tab, this.#currentLocation());
+        const location = this.#currentLocation();
+        if (tab.window.minimized && location.route !== tab.route) {
+            tab.window = { ...tab.window, minimized: false };
+            this.trigger('window.restored', tab);
+        }
+
+        Object.assign(tab, location);
         Object.assign(tab, this.#moduleFor(tab.route, tab));
 
         if (this.#pendingFocus === tab) {

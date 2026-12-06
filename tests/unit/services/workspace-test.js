@@ -22,6 +22,8 @@ import {
     DEFAULT_SPLIT_RATIO,
     SPLIT_RATIO_LIMITS,
     SPLIT_FOCUS,
+    WINDOW_ZONES,
+    normalizeWindow,
 } from '@fleetbase/ember-core/services/workspace';
 
 /**
@@ -336,6 +338,7 @@ module('Unit | Service | workspace', function (hooks) {
                 parked: [],
                 scroll: { top: 0, left: 0 },
                 split: null,
+                window: { zone: null, minimized: false },
                 openedAt: 5,
             });
         });
@@ -1458,6 +1461,93 @@ module('Unit | Service | workspace', function (hooks) {
             service.destroy();
             await settled();
             assert.deepEqual(this.panels.overlays, [], 'nothing reopened');
+        });
+    });
+
+    module('windows (D)', function () {
+        test('normalizeWindow keeps a known zone and a minimized flag', function (assert) {
+            assert.strictEqual(WINDOW_ZONES.length, 11);
+            assert.true(WINDOW_ZONES.includes('right-half'));
+            assert.deepEqual(normalizeWindow(null), { zone: null, minimized: false });
+            assert.deepEqual(normalizeWindow('x'), { zone: null, minimized: false });
+            assert.deepEqual(normalizeWindow({ zone: 'left-third', minimized: true }), { zone: 'left-third', minimized: true });
+            assert.deepEqual(normalizeWindow({ zone: 'sideways', minimized: 'yes' }), { zone: null, minimized: false });
+        });
+
+        test('a tab reads, copies and serializes its window', function (assert) {
+            const tab = new WorkspaceTab({ url: '/a', window: { zone: 'top-right', minimized: true } });
+            assert.deepEqual(tab.window, { zone: 'top-right', minimized: true });
+            const json = tab.toJSON();
+            assert.deepEqual(json.window, tab.window);
+            assert.notStrictEqual(json.window, tab.window, 'a copy');
+            assert.deepEqual(serializeTabForServer(tab).window, tab.window);
+        });
+
+        test('minimizeTab keeps the page and marks the window; focusing restores it', async function (assert) {
+            const service = await this.boot();
+            const events = [];
+            service.on('window.minimized', (tab) => events.push(['min', tab.id]));
+            service.on('window.restored', (tab) => events.push(['restore', tab.id]));
+            const tab = service.activeTab;
+
+            assert.true(service.minimizeTab(tab.id));
+            assert.true(tab.window.minimized);
+            assert.false(service.minimizeTab(tab.id), 'already minimized');
+            assert.false(service.minimizeTab('nope'));
+            assert.strictEqual(service.activeTab, tab, 'still the active tab');
+            assert.deepEqual(this.router.transitions, [], 'the page stays');
+            assert.true(this.cached().workspaces[0].tabs[0].window.minimized, 'cached at once');
+
+            assert.strictEqual(service.restoreTab(tab.id), tab);
+            assert.false(tab.window.minimized);
+            assert.deepEqual(events, [
+                ['min', tab.id],
+                ['restore', tab.id],
+            ]);
+        });
+
+        test('focusing a minimized background tab restores it and goes there', async function (assert) {
+            const service = await this.boot();
+            const first = service.activeTab;
+            const other = service.openTab('/iam');
+            await settled();
+            service.minimizeTab(first.id);
+
+            service.focusTab(first.id);
+            await settled();
+            assert.false(first.window.minimized);
+            assert.strictEqual(service.activeTab, first);
+            assert.strictEqual(this.router.currentURL, '/fleet-ops');
+            assert.false(other.window.minimized);
+        });
+
+        test('another page in a minimized window restores it; a query change does not', async function (assert) {
+            const service = await this.boot();
+            const tab = service.activeTab;
+            service.minimizeTab(tab.id);
+
+            this.router.go('console.fleet-ops.index', '/fleet-ops?zoom=3', {}, { zoom: 3 });
+            assert.true(tab.window.minimized, 'the map moved, same page');
+
+            this.go('/fleet-ops/operations/orders');
+            assert.false(tab.window.minimized);
+            assert.strictEqual(tab.url, '/fleet-ops/operations/orders');
+        });
+
+        test('snapTab sets a zone, restores a minimized window and ignores no-ops', async function (assert) {
+            const service = await this.boot();
+            const tab = service.activeTab;
+            const snapped = [];
+            service.on('window.snapped', (snappedTab) => snapped.push(snappedTab.window.zone));
+
+            assert.deepEqual(service.snapTab(tab.id, 'right-half'), { zone: 'right-half', minimized: false });
+            assert.strictEqual(service.snapTab(tab.id, 'right-half'), tab.window, 'same zone: unchanged');
+            service.minimizeTab(tab.id);
+            assert.deepEqual(service.snapTab(tab.id, 'right-half'), { zone: 'right-half', minimized: false }, 'restores');
+            assert.deepEqual(service.snapTab(tab.id, 'diagonal'), { zone: null, minimized: false }, 'unknown fills');
+            assert.strictEqual(service.snapTab('nope', 'left-half'), null);
+            assert.deepEqual(snapped, ['right-half', 'right-half', null]);
+            assert.deepEqual(this.cached().workspaces[0].tabs[0].window, { zone: null, minimized: false });
         });
     });
 
