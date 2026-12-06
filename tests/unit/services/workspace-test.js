@@ -543,6 +543,16 @@ module('Unit | Service | workspace', function (hooks) {
                 assert.strictEqual(service.activeTab.url, '/fleet-ops/management/drivers/d1');
             });
 
+            test('the window already at the link is restored', async function (assert) {
+                const tab = tabJSON('b', '/fleet-ops/management/drivers/d1', { route: RECORD, window: { zone: 'top-left', minimized: true } });
+                this.fetch.getResponse = [serverWorkspace('w1', 'Main', [tabJSON('a', '/iam', { route: 'console.iam.index' }), tab], { is_default: true, is_active: true })];
+                this.router.routes['/fleet-ops/management/drivers/d1'] = { name: RECORD, params: { public_id: 'd1' } };
+                const service = await this.boot();
+
+                assert.strictEqual(service.activeTab.id, 'b');
+                assert.deepEqual(service.activeTab.window, { zone: 'top-left', minimized: false });
+            });
+
             test('else a new window on the left half', async function (assert) {
                 this.fetch.getResponse = [serverWorkspace('w1', 'Main', [tabJSON('a', '/iam', { route: 'console.iam.index' })], { is_default: true, is_active: true })];
                 const service = await this.boot();

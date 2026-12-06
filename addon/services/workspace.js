@@ -1206,16 +1206,19 @@ export default class WorkspaceService extends Service.extend(Evented) {
         const ws = this.#ensureWorkspace();
         const location = this.#currentLocation();
         let tab = ws.tabs.find((open) => open.url === location.url);
+        if (tab) {
+            return this.#adoptTab(ws, tab, () => {});
+        }
 
         if (!tab) {
             const poppedOut = ws.tabs.find((open) => open.split?.url === location.url && open.url);
             if (poppedOut) {
-                return this.#adoptRecord(ws, poppedOut, () => this.router.transitionTo(poppedOut.url));
+                return this.#adoptTab(ws, poppedOut, () => this.router.transitionTo(poppedOut.url));
             }
 
             const list = this.#listTabOf(ws.tabs, location);
             if (list) {
-                return this.#adoptRecord(ws, list, () => Object.assign(list, location, this.#moduleFor(location.route, list)));
+                return this.#adoptTab(ws, list, () => Object.assign(list, location, this.#moduleFor(location.route, list)));
             }
         }
 
@@ -1243,8 +1246,8 @@ export default class WorkspaceService extends Service.extend(Evented) {
         return tab;
     }
 
-    /** Focus `tab` for a record's link and `show` the record there. */
-    #adoptRecord(ws, tab, show) {
+    /** Focus `tab` for the page that was opened, restored if minimized, and `show` the page there. */
+    #adoptTab(ws, tab, show) {
         if (tab.window.minimized) {
             tab.window = { ...tab.window, minimized: false };
             this.trigger('window.restored', tab);
