@@ -1220,13 +1220,14 @@ export default class WorkspaceService extends Service.extend(Evented) {
         }
 
         if (!tab) {
+            // Read before the window is added, which would otherwise be its own list.
+            const zone = location.models.length ? this.#lastZoneOf(location) : null;
             tab = this.#addTab(ws, location);
             if (!tab) {
                 return null;
             }
 
             if (location.models.length) {
-                const zone = this.#lastZoneOf(location);
                 tab.window = normalizeWindow({ zone: zone === undefined ? 'left-half' : zone });
             }
         }
@@ -1263,18 +1264,25 @@ export default class WorkspaceService extends Service.extend(Evented) {
 
     /**
      * The tab on the list a record's page belongs to: the one whose route the
-     * record's route is under, as `…drivers.index.details` is under
-     * `…drivers.index`. The nearest such list wins. Only for a record (a page with models).
+     * record's route is under, as `…drivers.index.details.index` is under
+     * `…drivers.index.index`, or a window on another record of that list. The
+     * nearest such list wins. Only for a record (a page with models).
      */
     #listTabOf(tabs, location) {
         if (!location.models.length || !location.route) {
             return null;
         }
 
+        // Leaf `index` routes say nothing of where a page sits: `drivers.index.index` is the list.
+        const base = (route) => String(route ?? '').replace(/(\.index)+$/, '');
+        const record = base(location.route);
         let best = null;
+        let bestLength = 0;
         for (const open of tabs) {
-            if (open.route && location.route.startsWith(`${open.route}.`) && (!best || open.route.length > best.route.length)) {
+            const list = base(open.route);
+            if (list && (record === list || record.startsWith(`${list}.`)) && list.length > bestLength) {
                 best = open;
+                bestLength = list.length;
             }
         }
         return best;
