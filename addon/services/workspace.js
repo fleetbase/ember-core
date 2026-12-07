@@ -104,7 +104,7 @@ export const SPLIT_RATIO_LIMITS = { min: 0.25, max: 0.75 };
  *
  * @type {Number}
  */
-export const DEFAULT_SPLIT_RATIO = 0.6;
+export const DEFAULT_SPLIT_RATIO = 0.5;
 
 /** Which pane of a split has the focus: the tab's own page or the split page. */
 export const SPLIT_FOCUS = ['main', 'split'];
@@ -173,7 +173,12 @@ export function normalizeWindow(state) {
         return { zone: null, minimized: false };
     }
 
-    return { zone: WINDOW_ZONES.includes(state.zone) ? state.zone : null, minimized: state.minimized === true };
+    const window = { zone: WINDOW_ZONES.includes(state.zone) ? state.zone : null, minimized: state.minimized === true };
+    // A record popped out into a window of its own (D): it shows the record alone.
+    if (state.record === true) {
+        window.record = true;
+    }
+    return window;
 }
 
 function normalizeScroll(scroll) {
@@ -773,7 +778,7 @@ export default class WorkspaceService extends Service.extend(Evented) {
             return null;
         }
 
-        const next = normalizeWindow({ zone, minimized: false });
+        const next = normalizeWindow({ ...tab.window, zone, minimized: false });
         if (next.zone !== tab.window.zone || tab.window.minimized) {
             tab.window = next;
             this.trigger('window.snapped', tab);
@@ -781,6 +786,57 @@ export default class WorkspaceService extends Service.extend(Evented) {
         }
 
         return tab.window;
+    }
+
+    /**
+     * Pop a record out into a window of its own (D): a new tab at the record's
+     * page whose window shows the record alone. The tab being left goes back
+     * to `leaveAt`, the list the record was opened from.
+     *
+     * @method openRecordWindow
+     * @param {String} url The record's page
+     * @param {Object} [options]
+     * @param {String} [options.title]
+     * @param {String} [options.leaveAt]
+     * @param {String} [options.zone='right-third'] Where the window snaps
+     * @returns {WorkspaceTab|null}
+     */
+    openRecordWindow(url, { title, leaveAt, zone = 'right-third' } = {}) {
+        const tab = this.openTab(url, { title, leaveAt });
+        if (!tab) {
+            return null;
+        }
+
+        tab.window = normalizeWindow({ zone, record: true });
+        this.#changed(this.activeWorkspace);
+        return tab;
+    }
+
+    /**
+     * ↙ Dock a record window back: close it and show the record over its list,
+     * in the window on that list if there is one, else where the focus lands.
+     *
+     * @method dockRecordWindow
+     * @param {String} id The record window's tab id
+     * @returns {Boolean} Whether it docked
+     */
+    dockRecordWindow(id) {
+        const tab = this.getTab(id);
+        if (!tab?.url) {
+            return false;
+        }
+
+        const url = tab.url;
+        const list = this.#listTabOf(
+            this.tabs.filter((open) => open !== tab && !open.window.record),
+            { route: tab.route, models: tab.models ?? [] }
+        );
+        this.closeTab(id);
+        if (list) {
+            this.focusTab(list.id);
+        }
+        this.router.transitionTo(url);
+        return true;
     }
 
     // ============================================================================
@@ -1164,6 +1220,10 @@ export default class WorkspaceService extends Service.extend(Evented) {
         if (tab.window.minimized && location.route !== tab.route) {
             tab.window = { ...tab.window, minimized: false };
             this.trigger('window.restored', tab);
+        }
+
+        if (tab.window.record && !location.models.length) {
+            tab.window = normalizeWindow({ ...tab.window, record: false });
         }
 
         Object.assign(tab, location);
