@@ -1571,6 +1571,53 @@ module('Unit | Service | workspace', function (hooks) {
             assert.deepEqual(normalizeWindow({ zone: 'sideways', minimized: 'yes' }), { zone: null, minimized: false });
         });
 
+        test('normalizeWindow keeps a record flag only when set', function (assert) {
+            assert.deepEqual(normalizeWindow({ zone: 'right-third', record: true }), { zone: 'right-third', minimized: false, record: true });
+            assert.deepEqual(normalizeWindow({ record: 'yes' }), { zone: null, minimized: false });
+            assert.deepEqual(normalizeWindow({ record: false }), { zone: null, minimized: false });
+        });
+
+        module('record windows', function (hooks) {
+            const LIST = 'console.fleet-ops.management.drivers.index.index';
+            const RECORD = 'console.fleet-ops.management.drivers.index.details.index';
+
+            hooks.beforeEach(function () {
+                this.router.routes['/fleet-ops/management/drivers'] = { name: LIST };
+                this.router.routes['/fleet-ops/management/drivers/d1'] = { name: RECORD, params: { public_id: 'd1' } };
+            });
+
+            test('a record pops out into a window of its own and its list stays behind', async function (assert) {
+                const service = await this.boot();
+                this.go('/fleet-ops/management/drivers/d1');
+                const list = service.activeTab;
+
+                const tab = service.openRecordWindow('/fleet-ops/management/drivers/d1', { title: 'Mira', leaveAt: '/fleet-ops/management/drivers' });
+                assert.notStrictEqual(tab, list);
+                assert.strictEqual(service.activeTab, tab);
+                assert.deepEqual(tab.window, { zone: 'right-third', minimized: false, record: true });
+                assert.strictEqual(list.url, '/fleet-ops/management/drivers', 'the list stays behind');
+
+                service.snapTab(tab.id, 'left-half');
+                assert.true(tab.window.record, 'snapping keeps it a record window');
+
+                this.go('/fleet-ops/management/drivers');
+                assert.false('record' in tab.window, 'a record window that leaves its record is a plain window');
+            });
+
+            test('↙ docks it back over its list', async function (assert) {
+                const service = await this.boot();
+                this.go('/fleet-ops/management/drivers/d1');
+                const list = service.activeTab;
+                const tab = service.openRecordWindow('/fleet-ops/management/drivers/d1', { leaveAt: '/fleet-ops/management/drivers' });
+
+                assert.true(service.dockRecordWindow(tab.id));
+                assert.notOk(service.getTab(tab.id), 'the record window closes');
+                assert.strictEqual(service.activeTab, list);
+                assert.strictEqual(list.url, '/fleet-ops/management/drivers/d1', 'the record over its list');
+                assert.false(service.dockRecordWindow('nope'));
+            });
+        });
+
         test('a tab reads, copies and serializes its window', function (assert) {
             const tab = new WorkspaceTab({ url: '/a', window: { zone: 'top-right', minimized: true } });
             assert.deepEqual(tab.window, { zone: 'top-right', minimized: true });
@@ -1650,17 +1697,17 @@ module('Unit | Service | workspace', function (hooks) {
 
     module('split view', function () {
         test('normalizeSplit keeps a path split and clamps its ratio', function (assert) {
-            assert.strictEqual(DEFAULT_SPLIT_RATIO, 0.6);
+            assert.strictEqual(DEFAULT_SPLIT_RATIO, 0.5);
             assert.deepEqual(SPLIT_RATIO_LIMITS, { min: 0.25, max: 0.75 });
             assert.deepEqual(SPLIT_FOCUS, ['main', 'split']);
             assert.strictEqual(normalizeSplit(null), null);
             assert.strictEqual(normalizeSplit('x'), null);
             assert.strictEqual(normalizeSplit({ url: 'fleet-ops' }), null, 'not a path');
             assert.strictEqual(normalizeSplit({ url: '//evil.example' }), null, 'protocol-relative');
-            assert.deepEqual(normalizeSplit({ url: '/a' }), { url: '/a', title: null, ratio: 0.6, focus: 'main' });
+            assert.deepEqual(normalizeSplit({ url: '/a' }), { url: '/a', title: null, ratio: 0.5, focus: 'main' });
             assert.deepEqual(normalizeSplit({ url: '/a', title: 'A', ratio: 0.9, focus: 'split' }), { url: '/a', title: 'A', ratio: 0.75, focus: 'split' });
             assert.strictEqual(normalizeSplit({ url: '/a', ratio: 0.1 }).ratio, 0.25);
-            assert.strictEqual(normalizeSplit({ url: '/a', ratio: 'x' }).ratio, 0.6);
+            assert.strictEqual(normalizeSplit({ url: '/a', ratio: 'x' }).ratio, 0.5);
             assert.strictEqual(normalizeSplit({ url: '/a', ratio: 0.456 }).ratio, 0.46, 'two decimals');
             assert.strictEqual(normalizeSplit({ url: '/a', title: '', focus: 'nope' }).focus, 'main');
         });
@@ -1681,7 +1728,7 @@ module('Unit | Service | workspace', function (hooks) {
             service.on('split.opened', (tab) => opened.push(tab));
 
             const split = service.openSplit('/iam', { title: 'IAM' });
-            assert.deepEqual(split, { url: '/iam', title: 'IAM', ratio: 0.6, focus: 'split' });
+            assert.deepEqual(split, { url: '/iam', title: 'IAM', ratio: 0.5, focus: 'split' });
             assert.strictEqual(service.activeTab.split, split);
             assert.deepEqual(opened, [service.activeTab]);
             assert.deepEqual(this.router.transitions, [], 'the tab stays on its page');
