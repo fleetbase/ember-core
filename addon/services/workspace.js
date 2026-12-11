@@ -611,6 +611,22 @@ export default class WorkspaceService extends Service.extend(Evented) {
         return Boolean(ws) && this.#homeOf(ws) === tab;
     }
 
+    /**
+     * Whether a route is the home page's: the home route itself, or one within
+     * it (`registerHome`'s `within`), e.g. the orders map.
+     *
+     * @method isHomeRoute
+     * @param {String} routeName
+     * @returns {Boolean}
+     */
+    isHomeRoute(routeName) {
+        if (!this.#home || typeof routeName !== 'string' || !routeName) {
+            return false;
+        }
+        const { route, within } = this.#home;
+        return routeName === route || routeName === within || routeName.startsWith(`${within}.`);
+    }
+
     getTab(id) {
         return this.tabs.find((tab) => tab.id === id) ?? null;
     }
@@ -1346,6 +1362,13 @@ export default class WorkspaceService extends Service.extend(Evented) {
 
     #onRouteWillChange(transition) {
         if (!transition?.queryParamsOnly) {
+            // The tab is leaving its page, not being switched to: it keeps that page's
+            // name while the next is on its way, not a title from its route.
+            const tab = this.activeTab;
+            const live = tab && this.switchingToId === null ? this.liveTitleFor(tab) : null;
+            if (live) {
+                tab.savedTitle = live;
+            }
             this.routeSettled = false;
         }
     }
