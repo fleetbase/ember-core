@@ -207,4 +207,28 @@ module('Unit | Service | socket (channel handles)', function (hooks) {
 
         assert.deepEqual(this.client.closed, ['chat.1', 'order.2']);
     });
+
+    test('a channel without consumers of its own stops calling back once closed', async function (assert) {
+        // Older or stand-in clients whose channels are only async iterables: the
+        // handle stops the callback and closes the channel itself.
+        const plain = fakeConsumer(0, () => {});
+        plain.name = 'chat.1';
+        plain.listener = () => ({ once: () => Promise.resolve() });
+        plain.closed = 0;
+        plain.close = () => plain.closed++;
+        this.client.subscribe = () => plain;
+
+        const received = [];
+        const handle = await this.service.listen('chat.1', (message) => received.push(message));
+        await settled();
+
+        plain.push('first');
+        await flush();
+        handle.close();
+        plain.push('second');
+        await flush();
+
+        assert.deepEqual(received, ['first']);
+        assert.strictEqual(plain.closed, 1, 'the channel is closed');
+    });
 });

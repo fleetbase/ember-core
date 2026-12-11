@@ -593,10 +593,8 @@ export default class SocketService extends Service {
         handle.timer = later(
             this,
             async () => {
+                // Closing the handle cancels this timer, so the handle is open here.
                 handle.timer = null;
-                if (handle.closed) {
-                    return;
-                }
 
                 const channel = this.socket.subscribe(channelId);
                 handle.channel = channel;
@@ -657,12 +655,15 @@ export default class SocketService extends Service {
 
         this.channels = this.channels.filter((tracked) => tracked !== channel);
 
-        if (consumer && typeof channel.killOutputConsumer === 'function') {
+        // A channel that hands out consumers (every SocketCluster channel does)
+        // also reports who else still reads it.
+        let otherConsumers = 0;
+        if (consumer) {
             channel.killOutputConsumer(consumer.id);
+            otherConsumers = channel.getOutputConsumerStatsList().length;
         }
 
         const stillListened = this.channels.some((tracked) => tracked.name === channel.name);
-        const otherConsumers = typeof channel.getOutputConsumerStatsList === 'function' ? channel.getOutputConsumerStatsList().length : 0;
 
         if (!stillListened && otherConsumers === 0) {
             channel.close();
