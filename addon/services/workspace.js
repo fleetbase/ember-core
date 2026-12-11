@@ -64,7 +64,34 @@ export const SCROLL_SELECTOR = '[data-canvas-layer="content"]';
  */
 export const MAX_WORKSPACES = 24;
 
+/**
+ * Most query results kept for going back to a tab (`#installQueryCache`).
+ *
+ * @type {Number}
+ */
+export const MAX_KEPT_QUERIES = 48;
+
 const LOCAL_ID_PREFIX = 'local-';
+
+/** A URL's path, without its query or hash. */
+function pathOf(url) {
+    return typeof url === 'string' ? url.split(/[?#]/)[0] : null;
+}
+
+/** The same string for the same query, whatever order its keys came in. */
+export function stableKey(value) {
+    if (Array.isArray(value)) {
+        return `[${value.map(stableKey).join(',')}]`;
+    }
+    if (value && typeof value === 'object') {
+        return `{${Object.keys(value)
+            .sort()
+            .filter((key) => value[key] !== undefined)
+            .map((key) => `${JSON.stringify(key)}:${stableKey(value[key])}`)
+            .join(',')}}`;
+    }
+    return JSON.stringify(value ?? null);
+}
 const SUBSTATE = /(^|[._-])(loading|error)$/;
 
 function newId(prefix) {
@@ -261,6 +288,16 @@ export class WorkspaceTab {
         return this.#service?.liveTitleFor(this) ?? this.savedTitle;
     }
 
+    /** Whether this is its workspace's home tab: first, pinned, never closed (`registerHome`). */
+    get isHome() {
+        return this.#service?.isHomeTab(this) ?? false;
+    }
+
+    /** Focused, its page still on its way. */
+    get isLoading() {
+        return this.#service?.switchingToId === this.id;
+    }
+
     toJSON() {
         return {
             id: this.id,
@@ -387,6 +424,23 @@ export default class WorkspaceService extends Service.extend(Evented) {
     @tracked routeSettled = true;
 
     /**
+     * The tab whose page is on screen. Focusing a tab makes it active at once
+     * (the taskbar follows the click); this one changes once its page has
+     * arrived, so a window keeps the title of the page it shows meanwhile.
+     *
+     * @type {String|null}
+     */
+    @tracked shownTabId = null;
+
+    /**
+     * The tab being gone to: its page is loading. Null once it has arrived, or
+     * the transition to it failed.
+     *
+     * @type {String|null}
+     */
+    @tracked switchingToId = null;
+
+    /**
      * Whether the server endpoints answered: null until `restore()` has tried.
      *
      * @type {Boolean|null}
@@ -411,6 +465,10 @@ export default class WorkspaceService extends Service.extend(Evented) {
     #needsAdopt = false;
     #liveOverlays = new Map();
     #restorers = new Map();
+    #home = null;
+    /** Query results by tab, model and query, reused while switching back to a tab (`#installQueryCache`). */
+    #queries = new Map();
+    #queryCacheInstalled = false;
 
     constructor() {
         super(...arguments);
@@ -480,6 +538,79 @@ export default class WorkspaceService extends Service.extend(Evented) {
      * @param {String} id Tab id
      * @returns {WorkspaceTab|null}
      */
+    /**
+     * The tab whose page is on screen (`shownTabId`), else the active one.
+     *
+     * @computed shownTab
+     * @returns {WorkspaceTab|null}
+     */
+    get shownTab() {
+        return this.tabs.find((tab) => tab.id === this.shownTabId) ?? this.activeTab;
+    }
+
+    /**
+     * Whether a tab's page is on its way: focused, not yet arrived.
+     *
+     * @computed isSwitching
+     * @returns {Boolean}
+     */
+    get isSwitching() {
+        return this.switchingToId !== null;
+    }
+
+    /**
+     * The page every workspace keeps as its first tab: pinned, never closed,
+     * where closing the last other tab comes back to. An extension registers
+     * it at boot, e.g. Fleet-Ops its orders map.
+     *
+     * @method registerHome
+     * @param {String} route The route its URL comes from, e.g. `console.fleet-ops`
+     * @param {Object} [options]
+     * @param {String} [options.title] Its title until its page names itself
+     * @param {String} [options.within] The routes that are its page, e.g. `console.fleet-ops.operations.orders`; defaults to `route`
+     */
+    registerHome(route, { title, within } = {}) {
+        if (!route) {
+            return;
+        }
+        this.#home = { route, title: title ?? null, within: within ?? route };
+        for (const ws of this._workspaces) {
+            this.#ensureHome(ws);
+        }
+    }
+
+    /**
+     * The home tab's URL, e.g. `/fleet-ops`; null without one registered.
+     *
+     * @computed homeUrl
+     * @returns {String|null}
+     */
+    get homeUrl() {
+        if (!this.#home) {
+            return null;
+        }
+        try {
+            return this.router.urlFor(this.#home.route) ?? null;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    /**
+     * Whether `tab` is its workspace's home tab: the first one, pinned, on the home page.
+     *
+     * @method isHomeTab
+     * @param {WorkspaceTab} tab
+     * @returns {Boolean}
+     */
+    isHomeTab(tab) {
+        if (!tab || !this.#home) {
+            return false;
+        }
+        const ws = this._workspaces.find((open) => open.tabs.includes(tab));
+        return Boolean(ws) && this.#homeOf(ws) === tab;
+    }
+
     getTab(id) {
         return this.tabs.find((tab) => tab.id === id) ?? null;
     }
@@ -581,9 +712,14 @@ export default class WorkspaceService extends Service.extend(Evented) {
         }
 
         const tab = ws.tabs[index];
+        if (this.#homeOf(ws) === tab) {
+            return false;
+        }
+
         const wasActive = ws.activeTabId === id;
         ws.tabs = ws.tabs.filter((open) => open !== tab);
         tab.parked.forEach((panel) => this.#liveOverlays.delete(panel.id));
+        this.#forgetQueries(tab.id);
 
         if (wasActive) {
             this.#parkOpenOverlays(null);
@@ -648,9 +784,15 @@ export default class WorkspaceService extends Service.extend(Evented) {
             return false;
         }
 
+        const home = this.#homeOf(ws);
+        if (tab === home) {
+            return false;
+        }
+
         const rest = ws.tabs.filter((open) => open !== tab);
         const pinnedCount = rest.filter((open) => open.pinned).length;
-        const [min, max] = tab.pinned ? [0, pinnedCount] : [pinnedCount, rest.length];
+        // Nothing goes before the home tab.
+        const [min, max] = tab.pinned ? [home ? 1 : 0, pinnedCount] : [pinnedCount, rest.length];
         const index = Math.min(Math.max(Number(toIndex) || 0, min), max);
 
         rest.splice(index, 0, tab);
@@ -674,10 +816,15 @@ export default class WorkspaceService extends Service.extend(Evented) {
             return false;
         }
 
+        if (this.#homeOf(ws) === tab) {
+            // The home tab stays pinned.
+            return true;
+        }
+
         tab.pinned = pinned === true;
         const others = ws.tabs.filter((open) => open !== tab);
         const pinnedCount = others.filter((open) => open.pinned).length;
-        others.splice(pinnedCount, 0, tab);
+        others.splice(tab.pinned ? pinnedCount : Math.max(pinnedCount, this.#homeOf(ws) ? 1 : 0), 0, tab);
         ws.tabs = others;
         this.#changed(ws);
         return true;
@@ -1017,6 +1164,7 @@ export default class WorkspaceService extends Service.extend(Evented) {
         const ws = new Workspace({ name: String(name ?? '').trim() || DEFAULT_WORKSPACE_NAME }, this);
         this._workspaces = [...this._workspaces, ws];
         this.#ops.push({ type: 'create', ws });
+        this.#ensureHome(ws);
         this.#changed(null);
         return ws;
     }
@@ -1402,6 +1550,116 @@ export default class WorkspaceService extends Service.extend(Evented) {
     }
 
     // ============================================================================
+    // Internals: the home tab
+    // ============================================================================
+
+    /** `ws`'s home tab: its first tab, when pinned and on the home page. */
+    #homeOf(ws) {
+        const first = ws?.tabs[0];
+        if (!this.#home || !first?.pinned) {
+            return null;
+        }
+        const url = this.homeUrl;
+        const within = this.#home.within;
+        const onHome = (url && pathOf(first.url) === url) || first.route === within || String(first.route ?? '').startsWith(`${within}.`);
+        return onHome ? first : null;
+    }
+
+    /**
+     * Keep `ws`'s home tab first and pinned: a tab already on the home page
+     * becomes it, else one is added. Marks `ws` for sync when it changed it.
+     */
+    #ensureHome(ws) {
+        if (!ws || !this.#home || this.#homeOf(ws)) {
+            return;
+        }
+
+        const url = this.homeUrl;
+        if (!url) {
+            return;
+        }
+
+        const within = this.#home.within;
+        let home = ws.tabs.find((tab) => pathOf(tab.url) === url || tab.route === within || String(tab.route ?? '').startsWith(`${within}.`));
+        if (!home) {
+            home = new WorkspaceTab({ url, route: this.#home.route, title: this.#home.title, ...this.#moduleFor(this.#home.route) }, this);
+            this.trigger('tab.opened', home, ws);
+        }
+
+        home.pinned = true;
+        ws.tabs = [home, ...ws.tabs.filter((tab) => tab !== home)];
+        this.#dirtyTabs.add(ws);
+    }
+
+    // ============================================================================
+    // Internals: data a tab loaded
+    // ============================================================================
+
+    /**
+     * Going back to a tab shows what it loaded at once and refreshes it behind:
+     * while a tab's page is on its way (`switchingToId`), a `store.query` its
+     * route asks again with the same query gets the records it got last time,
+     * which then update in place. Any other query, or the same one asked
+     * outside a tab switch (a filter, a refresh), goes to the server as before.
+     * Every query's result is kept, by tab, for that tab's next visit.
+     */
+    #installQueryCache() {
+        if (this.#queryCacheInstalled) {
+            return;
+        }
+        const store = getOwner(this)?.lookup('service:store');
+        if (!store || typeof store.query !== 'function') {
+            return;
+        }
+        this.#queryCacheInstalled = true;
+
+        const query = store.query;
+        const workspace = this;
+        store.query = function (modelName, params, options) {
+            return workspace.#query(this, query, modelName, params, options);
+        };
+    }
+
+    #query(store, query, modelName, params, options) {
+        const tabId = this.activeWorkspace?.activeTabId ?? null;
+        const key = tabId ? `${tabId}\u0000${modelName}\u0000${stableKey(params)}` : null;
+        const kept = key && this.switchingToId === tabId ? this.#queries.get(key) : null;
+        if (kept && !kept.isDestroyed && !kept.isDestroying) {
+            kept.update?.()?.catch?.(() => {});
+            return Promise.resolve(kept);
+        }
+
+        const result = query.call(store, modelName, params, options);
+        if (key) {
+            Promise.resolve(result)
+                .then((records) => this.#keepQuery(key, records))
+                .catch(() => {});
+        }
+        return result;
+    }
+
+    #keepQuery(key, records) {
+        if (!records || typeof records !== 'object') {
+            return;
+        }
+        this.#queries.delete(key);
+        this.#queries.set(key, records);
+        // The oldest go first past the limit.
+        while (this.#queries.size > MAX_KEPT_QUERIES) {
+            this.#queries.delete(this.#queries.keys().next().value);
+        }
+    }
+
+    #forgetQueries(tabId) {
+        const prefix = `${tabId}\u0000`;
+        for (const key of [...this.#queries.keys()]) {
+            if (key.startsWith(prefix)) {
+                this.#queries.delete(key);
+            }
+        }
+    }
+
+    // ============================================================================
     // Internals: tabs
     // ============================================================================
 
@@ -1416,6 +1674,7 @@ export default class WorkspaceService extends Service.extend(Evented) {
             ws = new Workspace({ name: DEFAULT_WORKSPACE_NAME, isDefault: true }, this);
             this._workspaces = [...this._workspaces, ws];
             this.#ops.push({ type: 'create', ws });
+            this.#ensureHome(ws);
         }
 
         this.activeWorkspaceId = ws.id;
@@ -1435,6 +1694,7 @@ export default class WorkspaceService extends Service.extend(Evented) {
 
             ws.tabs = ws.tabs.filter((open) => open !== evictable);
             evictable.parked.forEach((panel) => this.#liveOverlays.delete(panel.id));
+            this.#forgetQueries(evictable.id);
             this.trigger('tab.evicted', evictable, ws);
         }
 
@@ -1475,11 +1735,19 @@ export default class WorkspaceService extends Service.extend(Evented) {
         }
 
         this.#pendingFocus = tab;
+        this.switchingToId = tab.id;
+        const failed = () => {
+            // The page on screen stays: so does its title.
+            if (this.switchingToId === tab.id) {
+                this.switchingToId = null;
+            }
+        };
         try {
             const transition = this.router.transitionTo(tab.url);
-            transition?.catch?.(() => {});
+            transition?.catch?.(failed);
         } catch (_) {
             this.#pendingFocus = null;
+            failed();
         }
     }
 
@@ -1487,6 +1755,11 @@ export default class WorkspaceService extends Service.extend(Evented) {
      * Restore a tab's scroll and its auto-parked panels once its page has rendered.
      */
     #arrive(tab) {
+        this.shownTabId = tab.id;
+        if (this.switchingToId !== null) {
+            this.switchingToId = null;
+        }
+
         const scroll = { ...tab.scroll };
         const panels = tab.parked.filter((panel) => panel.auto);
         if (panels.length) {
@@ -1688,6 +1961,7 @@ export default class WorkspaceService extends Service.extend(Evented) {
 
     #apply(list, activeWorkspaceId) {
         this._workspaces = list.map((raw) => new Workspace(raw, this));
+        this._workspaces.forEach((ws) => this.#ensureHome(ws));
 
         const active = this._workspaces.find((ws) => ws.id === activeWorkspaceId) ?? this._workspaces.find((ws) => ws.isDefault) ?? this._workspaces[0];
         this.activeWorkspaceId = active?.id ?? null;
@@ -1702,6 +1976,7 @@ export default class WorkspaceService extends Service.extend(Evented) {
     }
 
     async #restore() {
+        this.#installQueryCache();
         const cached = this.#readCache();
         if (cached && !this.isRestored) {
             this.#apply(cached.workspaces, cached.activeWorkspaceId);
