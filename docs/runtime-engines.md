@@ -120,10 +120,10 @@ At boot a runtime engine therefore costs `routes.js` (9 KB for Pallet), `host-ap
 
 ## Other constraints
 
-- `baseUrl` defaults to `/engines-dist/<name>/`. Absolute URLs inside the engine's CSS still point there, so serve releases from that path. A CDN base works only for engines whose CSS uses relative URLs.
+- `baseUrl` comes from the API's entry. The console falls back to `/engines-dist/<name>/` only when an entry has none. registry-bridge sends one: by default it serves installed engines itself, from `<API URL>/~registry/v1/engines/files/<name>/<version>/`, and with `runtime_engines.base_url` set it points at that base instead. Absolute URLs inside the engine's CSS are not rewritten and still point at `/engines-dist/<name>/` on the console's origin, so an engine whose CSS uses absolute URLs needs that path served as well. Relative URLs work from any base.
 - Releases carry their own fingerprinted asset names; the host's fingerprint pass never sees them.
 - `mount.as` should match the route the engine was built for. `config.mountedEngineRoutePrefix` comes from the build.
-- Every release duplicates about 7.2 MB of `ember-intl/translations` in `engine-vendor.js`. This was already the case for every engine before runtime engines; removing it from engine builds is a separate fix.
+- Releases do not carry the console's `ember-intl/translations`: the release build drops the module from the copied bundle, and a console build that calls `lib/dedupe-engine-intl` no longer puts it into any lazy engine's `engine-vendor.js` (see above).
 
 ## Tests
 

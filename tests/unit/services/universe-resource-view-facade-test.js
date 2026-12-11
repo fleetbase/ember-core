@@ -1,7 +1,7 @@
 import { module, test } from 'qunit';
 import { setupTest } from 'dummy/tests/helpers';
 import { setupUniverseRegistryStubs } from 'dummy/tests/helpers/universe-registry-stubs';
-import { TableColumn, ResourceAction, ActionButton } from '@fleetbase/ember-core/contracts';
+import { TableColumn, ResourceAction, ActionButton, MenuItem } from '@fleetbase/ember-core/contracts';
 
 module('Unit | Service | universe (resource view facade)', function (hooks) {
     setupTest(hooks);
@@ -25,5 +25,23 @@ module('Unit | Service | universe (resource view facade)', function (hooks) {
 
         const found = views.resourceRegistryNames('fleet-ops', 'driver').flatMap((name) => views.get(name).map((item) => item.id));
         assert.deepEqual(found, ['a', 'b', 'c', 'd', 'e', 'f', 'g']);
+    });
+
+    test('registerDetailsTab delegates to the resource view service', function (assert) {
+        const views = this.owner.lookup('service:universe/resource-view-service');
+        const calls = [];
+        const original = views.registerDetailsTab;
+        views.registerDetailsTab = (...args) => {
+            calls.push(args);
+            return original.apply(views, args);
+        };
+
+        const tab = new MenuItem({ title: 'Safety', slug: 'safety' });
+        assert.true(this.universe.registerDetailsTab('fleet-ops', 'driver', tab));
+        assert.deepEqual(calls, [['fleet-ops', 'driver', tab]]);
+        assert.true(
+            views.get('fleet-ops:driver:details:tabs').some((item) => item.slug === 'safety'),
+            'the tab is in the details tabs slot'
+        );
     });
 });

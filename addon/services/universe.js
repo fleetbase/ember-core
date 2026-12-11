@@ -356,6 +356,20 @@ export default class UniverseService extends Service.extend(Evented) {
         return this.resourceViewService.registerDetailsMenuItem(extension, resource, action);
     }
 
+    /**
+     * Register a tab on a resource's details view, through
+     * `<extension>:<resource>:details:tabs`.
+     *
+     * @method registerDetailsTab
+     * @param {String} extension e.g. 'fleet-ops'
+     * @param {String} resource e.g. 'driver'
+     * @param {MenuItem|Object} menuItem The tab
+     * @returns {Boolean}
+     */
+    registerDetailsTab(extension, resource, menuItem) {
+        return this.resourceViewService.registerDetailsTab(extension, resource, menuItem);
+    }
+
     // ============================================================================
     // Application Container Registration (delegates to RegistryService)
     // ============================================================================
@@ -801,14 +815,30 @@ export default class UniverseService extends Service.extend(Evented) {
     }
 
     /**
-     * Register after boot callback
-     * Backward compatibility facade
+     * Run a callback once every extension has been set up and the boot
+     * callbacks have run, with the Universe service as its argument. Called
+     * after boot has finished, it runs the callback right away (asynchronously).
+     * Errors thrown by the callback are logged, not rethrown.
+     *
+     * Unlike `onBoot`, whose callbacks run as part of boot and are never run when
+     * registered afterwards, `afterBoot` always runs its callback exactly once.
      *
      * @method afterBoot
      * @param {Function} callback Callback function
+     * @returns {Promise} Resolves with the callback's result once it has run
      */
     afterBoot(callback) {
-        this.extensionManager.afterBoot(callback);
+        if (typeof callback !== 'function') {
+            return Promise.resolve();
+        }
+
+        return Promise.resolve(this.extensionManager.waitForBoot()).then(async () => {
+            try {
+                return await callback(this);
+            } catch (error) {
+                console.error('Error executing after boot callback:', error);
+            }
+        });
     }
 
     /**

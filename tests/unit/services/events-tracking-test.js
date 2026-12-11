@@ -164,16 +164,32 @@ module('Unit | Service | events (tracking)', function (hooks) {
             assert.strictEqual(this.propsOf('custom.event').user_id, undefined);
         });
 
-        test('the organization id is added when there is one', function (assert) {
-            this.service.currentUser.organization = { id: 'company-1' };
+        test('the organization id is added from the current user company id', function (assert) {
+            this.service.currentUser.companyId = 'company-1';
 
             this.service.trackEvent('custom.event');
 
             assert.strictEqual(this.propsOf('custom.event').organization_id, 'company-1');
         });
 
+        test("without a company id it falls back to the user's company uuid", function (assert) {
+            this.service.currentUser.user = { id: 'user-1', company_uuid: 'company-2' };
+
+            this.service.trackEvent('custom.event');
+
+            assert.strictEqual(this.propsOf('custom.event').organization_id, 'company-2');
+        });
+
+        test('there is no organization id without a company', function (assert) {
+            this.service.currentUser.user = { id: 'user-1' };
+
+            this.service.trackEvent('custom.event');
+
+            assert.false('organization_id' in this.propsOf('custom.event'));
+        });
+
         test('the organization context can be switched off', function (assert) {
-            this.service.currentUser.organization = { id: 'company-1' };
+            this.service.currentUser.companyId = 'company-1';
             config.events = { enrich: { organization: false } };
 
             this.service.trackEvent('custom.event');
