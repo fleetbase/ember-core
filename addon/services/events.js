@@ -407,9 +407,11 @@ export default class EventsService extends Service.extend(Evented) {
             enriched.user_id = this.currentUser.user.id;
         }
 
-        // Add organization context if enabled
-        if (enrichConfig.organization !== false && this.currentUser?.organization) {
-            enriched.organization_id = this.currentUser.organization.id;
+        // Add organization context if enabled. The current-user service holds the
+        // active organization as `companyId` (the user's `company_uuid`).
+        const organizationId = this.currentUser?.companyId ?? this.currentUser?.user?.company_uuid;
+        if (enrichConfig.organization !== false && organizationId) {
+            enriched.organization_id = organizationId;
         }
 
         // Add timestamp if enabled
