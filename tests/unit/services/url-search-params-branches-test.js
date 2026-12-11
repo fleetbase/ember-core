@@ -54,12 +54,23 @@ module('Unit | Service | url-search-params (branches)', function (hooks) {
             assert.deepEqual(this.service.getParam('ids'), ['a', 'b']);
         });
 
-        test('a string is percent-encoded on the way in', function (assert) {
+        test('a string is stored as is and encoded once in the url', function (assert) {
             this.withSearch('');
 
-            this.service.setParam('query', 'a b&c');
+            this.service.setParam('query', 'a b&c%');
 
-            assert.strictEqual(this.service.urlParams.get('query'), 'a%20b%26c');
+            assert.strictEqual(this.service.urlParams.get('query'), 'a b&c%');
+            assert.strictEqual(this.service.getParam('query'), 'a b&c%', 'it reads back as it was written');
+            assert.strictEqual(this.service.urlParams.toString(), 'query=a+b%26c%25', 'encoded once, not twice');
+        });
+
+        test('a string round-trips through the url', function (assert) {
+            this.withSearch('');
+
+            this.service.setParam('query', 'Café 50%/km');
+            this.withSearch(`?${this.service.urlParams.toString()}`);
+
+            assert.strictEqual(this.service.getParam('query'), 'Café 50%/km');
         });
 
         test('a number is stored as its string form', function (assert) {
