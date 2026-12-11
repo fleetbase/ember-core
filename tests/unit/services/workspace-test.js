@@ -772,6 +772,7 @@ module('Unit | Service | workspace', function (hooks) {
 
             this.router.trigger('routeWillChange', {});
             assert.strictEqual(tab.title, tab.savedTitle, 'mid-transition shows the saved title');
+            assert.strictEqual(tab.savedTitle, 'Orders · Map', 'the page it is leaving: not a name from its route');
 
             this.router.trigger('routeWillChange', { queryParamsOnly: true });
             this.router.trigger('routeDidChange', {});
@@ -1847,6 +1848,19 @@ module('Unit | Service | workspace', function (hooks) {
     });
 
     module('home tab', function () {
+        test('isHomeRoute: the home route and the routes within it, nothing before one is registered', async function (assert) {
+            const service = await this.boot();
+            assert.false(service.isHomeRoute('console.fleet-ops'));
+
+            service.registerHome('console.fleet-ops', { within: 'console.fleet-ops.operations.orders' });
+            assert.true(service.isHomeRoute('console.fleet-ops'));
+            assert.true(service.isHomeRoute('console.fleet-ops.operations.orders'));
+            assert.true(service.isHomeRoute('console.fleet-ops.operations.orders.index.details'));
+            assert.false(service.isHomeRoute('console.fleet-ops.operations.ordersx'));
+            assert.false(service.isHomeRoute('console.fleet-ops.management.drivers.index'));
+            assert.false(service.isHomeRoute(null));
+        });
+
         test('the tab on the home page becomes the home tab: first, pinned, never closed, moved or unpinned', async function (assert) {
             const service = await this.boot();
             const iam = service.openTab('/iam');
