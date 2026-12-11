@@ -8,6 +8,11 @@ import { later } from '@ember/runloop';
  * @class LoaderService
  * @extends Service
  */
+/** Whether the Map-Canvas+ shell is on screen. */
+function isCanvasShell() {
+    return typeof document !== 'undefined' && document.querySelector('.fb-canvas') !== null;
+}
+
 export default class LoaderService extends Service {
     /**
      * Tracks the routes that have been loaded.
@@ -43,6 +48,13 @@ export default class LoaderService extends Service {
      */
     showOnInitialTransition(transition, target, options = { loadingMessage: 'Loading...', opacity: 0.1 }) {
         const route = transition.to.name;
+
+        // On the canvas a window shows its own page loading (the bar's sweep, a pane's
+        // skeleton), and a message here would land on whichever page section came first.
+        if (isCanvasShell()) {
+            this.routesLoaded = [...this.routesLoaded, route];
+            return;
+        }
         const isSameRoute = transition.from ? transition.to.name === transition.from.name : false;
 
         if (!this.routesLoaded.includes(route) || !isSameRoute) {
