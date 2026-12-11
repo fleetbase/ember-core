@@ -832,7 +832,7 @@ export default class UniverseService extends Service.extend(Evented) {
             return Promise.resolve();
         }
 
-        return this.extensionManager.waitForBoot().then(async () => {
+        return Promise.resolve(this.extensionManager.waitForBoot()).then(async () => {
             try {
                 return await callback(this);
             } catch (error) {
