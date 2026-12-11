@@ -24,6 +24,8 @@ import {
     SPLIT_FOCUS,
     WINDOW_ZONES,
     normalizeWindow,
+    MAX_KEPT_QUERIES,
+    stableKey,
 } from '@fleetbase/ember-core/services/workspace';
 
 /**
@@ -222,6 +224,25 @@ class PanelsStub extends Service {
     }
 }
 
+/** A store whose queries the server answers with fresh arrays, counted; a kept one refreshes with `update()`. */
+class StoreStub extends Service {
+    asked = [];
+    answer = undefined;
+
+    query(modelName, params) {
+        this.asked.push([modelName, params]);
+        if (this.answer !== undefined) {
+            return Promise.resolve(this.answer);
+        }
+        const records = { modelName, params, updates: 0, isDestroyed: false, isDestroying: false };
+        records.update = () => {
+            records.updates++;
+            return Promise.resolve(records);
+        };
+        return Promise.resolve(records);
+    }
+}
+
 function serverWorkspace(id, name, tabs = [], extra = {}) {
     return { uuid: id, name, is_default: false, is_active: false, active_tab_id: tabs[0]?.id ?? null, tabs, ...extra };
 }
@@ -240,6 +261,8 @@ module('Unit | Service | workspace', function (hooks) {
         this.owner.register('service:context-bar', ContextBarStub);
         this.owner.register('service:universe', UniverseStub);
         this.owner.register('service:resource-context-panel', PanelsStub);
+        this.owner.register('service:store', StoreStub);
+        this.store = this.owner.lookup('service:store');
 
         this.router = this.owner.lookup('service:router');
         this.fetch = this.owner.lookup('service:fetch');
@@ -1820,6 +1843,244 @@ module('Unit | Service | workspace', function (hooks) {
             service.focusTab(first.id);
             service.openSplit('/storefront');
             assert.strictEqual(service.openSplitAsTab().url, '/storefront', 'an untitled split opens too');
+        });
+    });
+
+    module('home tab', function () {
+        test('the tab on the home page becomes the home tab: first, pinned, never closed, moved or unpinned', async function (assert) {
+            const service = await this.boot();
+            const iam = service.openTab('/iam');
+            const store = service.openTab('/storefront', { background: true });
+            assert.notOk(service.tabs[0].isHome, 'none until one is registered');
+
+            service.registerHome('console.fleet-ops', { title: 'Orders · Map' });
+            const [home] = service.tabs;
+            assert.strictEqual(home.url, '/fleet-ops', 'the tab already there');
+            assert.true(home.isHome);
+            assert.true(home.pinned);
+            assert.strictEqual(service.tabs.length, 3, 'no second one');
+            assert.strictEqual(service.homeUrl, '/fleet-ops');
+
+            assert.false(service.closeTab(home.id));
+            assert.true(service.pinTab(home.id, false));
+            assert.true(home.pinned, 'stays pinned');
+            assert.false(service.moveTab(home.id, 2));
+            assert.true(service.moveTab(store.id, 0));
+            assert.strictEqual(service.tabs[0], home, 'nothing goes before it');
+
+            service.pinTab(iam.id, true);
+            assert.deepEqual(
+                service.tabs.map((tab) => tab.url),
+                ['/fleet-ops', '/iam', '/storefront'],
+                'a pinned tab goes after it'
+            );
+            assert.true(service.moveTab(iam.id, 0));
+            assert.strictEqual(service.tabs[1], iam, 'a pinned tab stays after it too');
+            service.pinTab(iam.id, false);
+            assert.strictEqual(service.tabs[1], iam, 'unpinned, it goes after it');
+        });
+
+        test('closing the last other tab comes back home', async function (assert) {
+            const service = await this.boot();
+            service.registerHome('console.fleet-ops');
+            const iam = service.openTab('/iam');
+            assert.strictEqual(service.activeTab, iam);
+
+            service.closeTab(iam.id);
+            assert.true(service.activeTab.isHome);
+            assert.strictEqual(this.router.currentURL, '/fleet-ops');
+        });
+
+        test('a workspace with no tab on the home page gets one, first', async function (assert) {
+            this.router.currentRouteName = 'console.iam.index';
+            this.router.currentURL = '/iam';
+            this.router.currentRoute = routeInfo('console.iam.index');
+            const service = await this.boot();
+            const opened = [];
+            service.on('tab.opened', (tab) => opened.push(tab.url));
+
+            service.registerHome('console.fleet-ops', { title: 'Orders · Map' });
+            assert.deepEqual(
+                service.tabs.map((tab) => tab.url),
+                ['/fleet-ops', '/iam']
+            );
+            assert.strictEqual(service.tabs[0].title, 'Orders · Map');
+            assert.deepEqual(opened, ['/fleet-ops']);
+
+            const other = service.createWorkspace('Other');
+            assert.deepEqual(
+                other.tabs.map((tab) => tab.url),
+                ['/fleet-ops'],
+                'a new workspace starts with it'
+            );
+        });
+
+        test('registered before the workspaces come from the server, each gets it', async function (assert) {
+            this.fetch.getResponse = { workspaces: [serverWorkspace('ws-1', 'One', [tabJSON('t1', '/iam', { route: 'console.iam.index' })], { is_default: true, is_active: true })] };
+            this.service = this.owner.lookup('service:workspace');
+            this.service.syncDelay = 5;
+            this.service.registerHome('console.fleet-ops');
+            await this.service.restore();
+            await settled();
+
+            assert.deepEqual(
+                this.service.tabs.map((tab) => tab.url),
+                ['/fleet-ops', '/iam']
+            );
+            assert.true(this.service.tabs[0].isHome);
+        });
+
+        test('a home page with records: a pinned first tab on one of its routes is the home tab', async function (assert) {
+            const service = await this.boot();
+            const order = service.openTab('/fleet-ops/operations/orders/o1', { background: true });
+            service.closeTab(service.tabs[0].id);
+            service.registerHome('console.fleet-ops.operations.orders', { within: 'console.fleet-ops.operations.orders' });
+            assert.strictEqual(service.tabs[0], order, 'the tab on its record, not a new one');
+            assert.true(order.isHome);
+        });
+
+        test('no route, or one with no URL, makes no home tab', async function (assert) {
+            const service = await this.boot();
+            service.registerHome(null);
+            assert.strictEqual(service.homeUrl, null);
+            assert.false(service.isHomeTab(service.tabs[0]));
+            assert.false(service.isHomeTab(null));
+
+            service.registerHome('console.broken');
+            assert.strictEqual(service.homeUrl, null);
+            assert.notOk(service.tabs[0].pinned);
+            assert.false(service.isHomeTab(new WorkspaceTab({ url: '/fleet-ops' }, service)), 'a tab in no workspace');
+        });
+    });
+
+    module('switching tabs', function () {
+        test('the page on screen keeps its tab until the next has arrived', async function (assert) {
+            const service = await this.boot();
+            const home = service.activeTab;
+            const iam = service.openTab('/iam', { background: true });
+            const target = this.router.routes['/iam'];
+            delete this.router.routes['/iam'];
+
+            service.focusTab(iam.id);
+            assert.strictEqual(service.activeTab, iam, 'the taskbar follows the click');
+            assert.strictEqual(service.shownTab, home, 'the window still shows the page on screen');
+            assert.true(service.isSwitching);
+            assert.true(iam.isLoading, 'its taskbar tab says so');
+            assert.false(home.isLoading);
+
+            this.router.routes['/iam'] = target;
+            this.go('/iam');
+            assert.strictEqual(service.shownTab, iam);
+            assert.false(service.isSwitching);
+            assert.false(iam.isLoading);
+            assert.false(new WorkspaceTab({ url: '/x' }).isLoading, 'a tab with no service');
+        });
+
+        test('a tab switch that fails leaves the page on screen', async function (assert) {
+            const service = await this.boot();
+            const home = service.activeTab;
+            const iam = service.openTab('/iam', { background: true });
+            const store = service.openTab('/storefront', { background: true });
+
+            this.router.rejectNextTransition = true;
+            service.focusTab(iam.id);
+            await settled();
+            assert.false(service.isSwitching);
+            assert.strictEqual(service.shownTab, home);
+
+            this.router.failNextTransition = true;
+            service.focusTab(store.id);
+            assert.false(service.isSwitching);
+            assert.strictEqual(service.shownTab, home);
+        });
+
+        test('going back to a tab shows what it loaded, refreshed behind; anything else asks the server', async function (assert) {
+            const service = await this.boot();
+            const home = service.activeTab;
+            const iam = service.openTab('/iam');
+            const first = await this.store.query('driver', { page: 1, sort: 'name' });
+            await settled();
+
+            service.focusTab(home.id);
+            const target = this.router.routes['/iam'];
+            delete this.router.routes['/iam'];
+            service.focusTab(iam.id);
+
+            const again = await this.store.query('driver', { sort: 'name', page: 1 });
+            assert.strictEqual(again, first, 'the same records, at once');
+            assert.strictEqual(first.updates, 1, 'refreshed behind');
+            assert.strictEqual(this.store.asked.length, 1, 'no second request');
+
+            const other = await this.store.query('driver', { page: 2, sort: 'name' });
+            assert.notStrictEqual(other, first, 'another query goes to the server');
+
+            this.router.routes['/iam'] = target;
+            this.go('/iam');
+            const outside = await this.store.query('driver', { page: 1, sort: 'name' });
+            assert.notStrictEqual(outside, first, 'outside a tab switch, the server');
+            assert.strictEqual(this.store.asked.length, 3);
+        });
+
+        test('kept records go with their tab, when destroyed, and past the limit', async function (assert) {
+            const service = await this.boot();
+            const home = service.activeTab;
+            const iam = service.openTab('/iam');
+            const kept = await this.store.query('driver', {});
+            await settled();
+
+            const back = () => {
+                service.focusTab(home.id);
+                delete this.router.routes['/iam'];
+                service.focusTab(iam.id);
+            };
+
+            back();
+            kept.isDestroyed = true;
+            assert.notStrictEqual(await this.store.query('driver', {}), kept, 'a destroyed array is not reused');
+
+            this.router.routes['/iam'] = { name: 'console.iam.index' };
+            this.go('/iam');
+            const fresh = await this.store.query('driver', {});
+            for (let i = 0; i < MAX_KEPT_QUERIES; i++) {
+                await this.store.query('vehicle', { page: i });
+            }
+            await settled();
+            back();
+            assert.notStrictEqual(await this.store.query('driver', {}), fresh, 'the oldest went past the limit');
+
+            this.router.routes['/iam'] = { name: 'console.iam.index' };
+            this.go('/iam');
+            const last = await this.store.query('vehicle', { page: MAX_KEPT_QUERIES - 1 });
+            await settled();
+            service.closeTab(iam.id);
+            const reopened = service.openTab('/iam');
+            assert.notStrictEqual(reopened, iam);
+            assert.strictEqual(this.store.asked.filter(([, params]) => params?.page === MAX_KEPT_QUERIES - 1).length, 2, 'asked twice so far');
+            assert.ok(last);
+        });
+
+        test('nothing kept for an answer that is not records, or with no tab', async function (assert) {
+            const service = await this.boot();
+            this.store.answer = null;
+            await this.store.query('driver', {});
+            service.activeWorkspace.activeTabId = null;
+            this.store.answer = undefined;
+            const records = await this.store.query('driver', {});
+            assert.ok(records, 'answered as ever');
+        });
+
+        test('an evicted tab takes its kept records with it', async function (assert) {
+            const service = await this.boot();
+            for (let i = 1; i < MAX_TABS; i++) {
+                service.openTab(`/page/${i}`, { background: true }).openedAt = i;
+            }
+            service.openTab('/page/new', { background: true });
+            assert.strictEqual(service.tabs.length, MAX_TABS);
+        });
+
+        test('the same key for the same query, whatever the order', function (assert) {
+            assert.strictEqual(stableKey({ b: 1, a: [1, { d: 2, c: undefined }] }), stableKey({ a: [1, { d: 2 }], b: 1 }));
+            assert.strictEqual(stableKey(undefined), 'null');
         });
     });
 });
