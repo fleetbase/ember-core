@@ -1823,9 +1823,11 @@ module('Unit | Service | workspace', function (hooks) {
             assert.strictEqual(tab.url, '/iam', 'the tab follows the router');
             assert.strictEqual(tab.savedTitle, 'IAM');
 
+            // The IAM page, now the main one, names itself.
+            this.contextBar.crumbs = [{ label: 'IAM' }];
             service.updateSplit({ title: null });
             service.swapSplit();
-            assert.strictEqual(tab.savedTitle, 'IAM', 'an untitled split leaves the saved title');
+            assert.strictEqual(tab.savedTitle, 'IAM', 'an untitled split leaves the name of the page being left');
             assert.strictEqual(tab.split.focus, 'split');
         });
 
@@ -1892,6 +1894,64 @@ module('Unit | Service | workspace', function (hooks) {
             assert.strictEqual(service.tabs[1], iam, 'a pinned tab stays after it too');
             service.pinTab(iam.id, false);
             assert.strictEqual(service.tabs[1], iam, 'unpinned, it goes after it');
+        });
+
+        test('isHomeLocation: the home routes, unless a query param the home page keeps is set otherwise', async function (assert) {
+            const service = await this.boot();
+            service.registerHome('console.fleet-ops', { within: 'console.fleet-ops.operations.orders', query: { layout: 'map' } });
+            assert.true(service.isHomeLocation({ route: 'console.fleet-ops.operations.orders.index', query: {} }));
+            assert.true(service.isHomeLocation({ route: 'console.fleet-ops.operations.orders.index', query: { layout: 'map', status: 'active' } }));
+            assert.false(service.isHomeLocation({ route: 'console.fleet-ops.operations.orders.index', query: { layout: 'table' } }));
+            assert.false(service.isHomeLocation({ route: 'console.iam.index', query: {} }));
+            assert.false(service.isHomeLocation(null));
+        });
+
+        test('a page reached from the home tab opens in a tab of its own; the home page reached from another tab goes back home', async function (assert) {
+            const service = await this.boot();
+            this.router.routes['/fleet-ops/operations/orders?layout=table'] = { name: 'console.fleet-ops.operations.orders.index', query: { layout: 'table' } };
+            this.router.routes['/fleet-ops/operations/orders?layout=map'] = { name: 'console.fleet-ops.operations.orders.index', query: { layout: 'map' } };
+            service.registerHome('console.fleet-ops', { within: 'console.fleet-ops.operations.orders', query: { layout: 'map' } });
+            const home = service.activeTab;
+            assert.true(home.isHome);
+
+            this.go('/fleet-ops/operations/orders?layout=map');
+            assert.strictEqual(service.activeTab, home, 'its own page in another view of the map stays home');
+
+            this.go('/fleet-ops/operations/orders?layout=table');
+            const table = service.activeTab;
+            assert.notStrictEqual(table, home, 'another view opens a tab of its own');
+            assert.strictEqual(table.url, '/fleet-ops/operations/orders?layout=table');
+            assert.strictEqual(home.url, '/fleet-ops/operations/orders?layout=map', 'the home tab keeps its page');
+            assert.strictEqual(service.tabs.length, 2);
+
+            this.go('/fleet-ops/operations/orders?layout=map');
+            assert.strictEqual(service.activeTab, home, 'back to the map goes back to the home tab');
+            assert.strictEqual(table.url, '/fleet-ops/operations/orders?layout=table', 'the other tab keeps its page');
+            assert.strictEqual(service.tabs.length, 2, 'no second map');
+
+            this.go('/fleet-ops/operations/orders?layout=table');
+            assert.strictEqual(service.activeTab, table, 'the view again focuses its tab');
+
+            service.focusTab(home.id);
+            this.go('/iam');
+            const iam = service.activeTab;
+            assert.strictEqual(iam.url, '/iam', 'a link from home opens a tab too');
+            assert.true(home.isHome);
+            assert.strictEqual(service.tabs[0], home);
+        });
+
+        test('a record on the home page stays in the tab it is opened from', async function (assert) {
+            const service = await this.boot();
+            service.registerHome('console.fleet-ops', { within: 'console.fleet-ops.operations.orders' });
+            const home = service.activeTab;
+
+            this.go('/fleet-ops/operations/orders/o1');
+            assert.strictEqual(service.activeTab, home, 'an order over the map stays home');
+            assert.strictEqual(home.url, '/fleet-ops/operations/orders/o1');
+
+            const iam = service.openTab('/iam');
+            this.go('/fleet-ops/operations/orders/o1');
+            assert.strictEqual(service.activeTab, iam, 'from another tab, a record is not pulled into the home tab');
         });
 
         test('closing the last other tab comes back home', async function (assert) {

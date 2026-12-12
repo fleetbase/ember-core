@@ -568,12 +568,13 @@ export default class WorkspaceService extends Service.extend(Evented) {
      * @param {Object} [options]
      * @param {String} [options.title] Its title until its page names itself
      * @param {String} [options.within] The routes that are its page, e.g. `console.fleet-ops.operations.orders`; defaults to `route`
+     * @param {Object} [options.query] Query params its page keeps, e.g. `{ layout: 'map' }`: a page within it with one of them set otherwise (the orders table) is another page
      */
-    registerHome(route, { title, within } = {}) {
+    registerHome(route, { title, within, query } = {}) {
         if (!route) {
             return;
         }
-        this.#home = { route, title: title ?? null, within: within ?? route };
+        this.#home = { route, title: title ?? null, within: within ?? route, query: plainObject(query) };
         for (const ws of this._workspaces) {
             this.#ensureHome(ws);
         }
@@ -625,6 +626,22 @@ export default class WorkspaceService extends Service.extend(Evented) {
         }
         const { route, within } = this.#home;
         return routeName === route || routeName === within || routeName.startsWith(`${within}.`);
+    }
+
+    /**
+     * Whether a page is the home page: on its routes (`isHomeRoute`), with none of the
+     * query params it keeps (`registerHome`'s `query`) set to anything else.
+     *
+     * @method isHomeLocation
+     * @param {{route: String, query: Object}} location
+     * @returns {Boolean}
+     */
+    isHomeLocation(location) {
+        if (!this.isHomeRoute(location?.route)) {
+            return false;
+        }
+        const query = location.query ?? {};
+        return Object.entries(this.#home.query ?? {}).every(([key, value]) => query[key] === undefined || query[key] === null || query[key] === '' || String(query[key]) === String(value));
     }
 
     getTab(id) {
@@ -1100,12 +1117,14 @@ export default class WorkspaceService extends Service.extend(Evented) {
             ratio: split.ratio,
             focus: split.focus === 'split' ? 'main' : 'split',
         });
-        if (split.title) {
-            tab.savedTitle = split.title;
-        }
 
         this.#changed(this.activeWorkspace);
         this.router.transitionTo(split.url);
+        // After the transition starts: leaving the page saves its name as the tab's,
+        // and the tab now shows the split's page.
+        if (split.title) {
+            tab.savedTitle = split.title;
+        }
         return tab.split;
     }
 
@@ -1388,6 +1407,20 @@ export default class WorkspaceService extends Service.extend(Evented) {
         }
 
         const location = this.#currentLocation();
+
+        // The home tab stays on the home page: a page reached from it (another view, a
+        // link) opens in a tab of its own, and the home page itself reached from another
+        // tab (not a record on it, which may have a window of its own) goes back to the
+        // home tab, each tab keeping the page it had.
+        const home = this.#homeOf(ws);
+        const leavesHome = home === tab && !this.isHomeLocation(location);
+        const comesHome = Boolean(home) && home !== tab && this.#pendingFocus !== tab && !location.models.length && this.isHomeLocation(location);
+        if (leavesHome || comesHome) {
+            this.#pendingFocus = null;
+            this.#adoptCurrentRoute({ except: tab, home: comesHome ? home : null });
+            return;
+        }
+
         if (tab.window.minimized && location.route !== tab.route) {
             tab.window = { ...tab.window, minimized: false };
             this.trigger('window.restored', tab);
@@ -1429,25 +1462,31 @@ export default class WorkspaceService extends Service.extend(Evented) {
      * list is restored and shows it over the list (2); else a new window opens
      * where that list's window was last snapped, or on the left half (3).
      */
-    #adoptCurrentRoute() {
+    #adoptCurrentRoute({ except = null, home = null } = {}) {
         if (!isTrackedRoute(this.router.currentRouteName)) {
             return null;
         }
 
         const ws = this.#ensureWorkspace();
         const location = this.#currentLocation();
-        let tab = ws.tabs.find((open) => open.url === location.url);
+        // Back to the home page from another tab: the home tab shows it.
+        if (home) {
+            return this.#adoptTab(ws, home, () => Object.assign(home, location, this.#moduleFor(location.route, home)));
+        }
+
+        const tabs = except ? ws.tabs.filter((open) => open !== except) : ws.tabs;
+        let tab = tabs.find((open) => open.url === location.url);
         if (tab) {
             return this.#adoptTab(ws, tab, () => {});
         }
 
         if (!tab) {
-            const poppedOut = ws.tabs.find((open) => open.split?.url === location.url && open.url);
+            const poppedOut = tabs.find((open) => open.split?.url === location.url && open.url);
             if (poppedOut) {
                 return this.#adoptTab(ws, poppedOut, () => this.router.transitionTo(poppedOut.url));
             }
 
-            const list = this.#listTabOf(ws.tabs, location);
+            const list = this.#listTabOf(tabs, location);
             if (list) {
                 return this.#adoptTab(ws, list, () => Object.assign(list, location, this.#moduleFor(location.route, list)));
             }
