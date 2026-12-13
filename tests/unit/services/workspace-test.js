@@ -1587,7 +1587,8 @@ module('Unit | Service | workspace', function (hooks) {
 
     module('windows (D)', function () {
         test('normalizeWindow keeps a known zone and a minimized flag', function (assert) {
-            assert.strictEqual(WINDOW_ZONES.length, 11);
+            assert.strictEqual(WINDOW_ZONES.length, 13);
+            assert.true(WINDOW_ZONES.includes('bottom-half'));
             assert.true(WINDOW_ZONES.includes('right-half'));
             assert.deepEqual(normalizeWindow(null), { zone: null, minimized: false });
             assert.deepEqual(normalizeWindow('x'), { zone: null, minimized: false });
