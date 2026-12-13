@@ -147,6 +147,38 @@ test('a release is extracted with every artifact a runtime mount needs', () => {
     assert.deepEqual(Object.keys(manifest.files).sort(), ['assets/engine.css', 'assets/engine.js', 'extension.js', 'host-app.js', 'routes.js', 'translations.json']);
 });
 
+test("the console's merged translations are removed from the engine bundle", () => {
+    const fixture = makeFixture();
+    const vendorUri = `/engines-dist/${ENGINE}/assets/engine-vendor.js`;
+    const translations = 'define("ember-intl/translations", ["exports"], function (_exports) {\n  _exports.default = [["en-us", { hello: "Hello (world); {name}" }]];\n});';
+    const hydrate = 'define("ember-intl/-private/utils/hydrate", ["exports", "ember-intl/translations"], function () {});';
+    write(fixture.distDir, vendorUri.slice(1), [hydrate, translations, 'define("ember-intl/services/intl", ["exports"], function () {});'].join('\n'));
+
+    // Add the vendor file to the engine's bundle and the module to the host, as a real build has them.
+    const html = path.join(fixture.distDir, 'index.html');
+    const manifestMeta = (assets) => escape(JSON.stringify({ bundles: { [ENGINE]: { assets } } }));
+    const assets = [
+        { uri: vendorUri, type: 'js' },
+        { uri: `/engines-dist/${ENGINE}/assets/engine.js`, type: 'js' },
+        { uri: `/engines-dist/${ENGINE}/assets/engine.css`, type: 'css' },
+    ];
+    fs.writeFileSync(html, fs.readFileSync(html, 'utf8').replace(manifestMeta(assets.slice(1)), manifestMeta(assets)));
+    fs.appendFileSync(path.join(fixture.distDir, 'assets/vendor.js'), '\ndefine("ember-intl/translations", ["exports"], function () {});');
+
+    const logs = [];
+    const manifest = extractRelease({ ...fixture, engineName: ENGINE, parseYaml, log: (message) => logs.push(message) });
+    const released = fs.readFileSync(path.join(fixture.outDir, ENGINE, 'assets/engine-vendor.js'), 'utf8');
+
+    assert.doesNotMatch(released, /define\("ember-intl\/translations"/);
+    assert.equal(released, [hydrate, '', 'define("ember-intl/services/intl", ["exports"], function () {});'].join('\n'), 'the modules around it are untouched');
+    assert.ok(logs.some((message) => /assets\/engine-vendor\.js: removed ember-intl\/translations \(\d+ KB\)/.test(message)));
+    assert.ok(manifest.requires.modules.includes('ember-intl/translations'), 'the bundle now takes the module from the host');
+    assert.ok(fs.readFileSync(path.join(fixture.distDir, vendorUri.slice(1)), 'utf8').includes(translations), 'the console build itself is not modified');
+
+    const { createHash } = require('crypto');
+    assert.equal(manifest.files['assets/engine-vendor.js'], `sha256-${createHash('sha256').update(released).digest('hex')}`, 'the hash is of the stripped file');
+});
+
 test('an extension that imports engine internals is not shipped standalone', () => {
     const fixture = makeFixture();
     const engineJs = path.join(fixture.distDir, `engines-dist/${ENGINE}/assets/engine.js`);

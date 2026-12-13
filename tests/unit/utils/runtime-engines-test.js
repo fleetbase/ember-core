@@ -5,6 +5,7 @@ import {
     RUNTIME_ENGINES_NAMESPACE,
     appendConfigMeta,
     createExtensionLoader,
+    defineConfigModule,
     fetchRuntimeEngines,
     findMissingModules,
     getRejectedRuntimeEngines,
@@ -136,6 +137,7 @@ module('Unit | Utility | runtime-engines', function (hooks) {
         for (const name of [ENGINE, '@acme/other-engine', '@acme/root-engine']) {
             delete window.requirejs.entries[`${name}/routes`];
             delete window.requirejs.entries[`${name}/extension`];
+            delete window.requirejs.entries[`${name}/config/environment`];
             document.querySelectorAll(`meta[name="${name}/config/environment"]`).forEach((meta) => meta.remove());
         }
         resetRuntimeEngines();
@@ -176,7 +178,14 @@ module('Unit | Utility | runtime-engines', function (hooks) {
                 extension: 'https://cdn.example.test/widgets/extension.js',
                 manifest: 'https://cdn.example.test/widgets/manifest.json',
                 requires: ['@fleetbase/ember-ui/components/button'],
+                scope: 'instance',
             });
+        });
+
+        test('an engine is for the whole instance unless the API scopes it to organizations', function (assert) {
+            assert.strictEqual(normalizeRuntimeEngine(rawEngine()).scope, 'instance');
+            assert.strictEqual(normalizeRuntimeEngine(rawEngine({ scope: 'organization' })).scope, 'organization');
+            assert.strictEqual(normalizeRuntimeEngine(rawEngine({ scope: 'anything else' })).scope, 'instance');
         });
 
         test('a minimal entry gets the build-time defaults', function (assert) {
@@ -315,6 +324,38 @@ module('Unit | Utility | runtime-engines', function (hooks) {
 
             appendConfigMeta(normalizeRuntimeEngine(rawEngine({ name: '@acme/other-engine', config: undefined })), doc);
             assert.strictEqual(doc.querySelectorAll('meta[name="@acme/other-engine/config/environment"]').length, 0);
+        });
+
+        test("the engine's config module is the manifest's config, whatever the bundle defines afterwards", function (assert) {
+            const id = `${ENGINE}/config/environment`;
+            const built = { modulePrefix: ENGINE, analytics: { key: null } };
+            // As the API serves it: what the engine was built with plus the instance's settings.
+            const engine = normalizeRuntimeEngine(rawEngine({ config: { modulePrefix: ENGINE, analytics: { key: 'pk_123' } } }));
+
+            assert.true(defineConfigModule(engine));
+
+            // The bundle then defines the module again: the meta reader in engine.js, the built values in config/environment.js.
+            window.define(id, ['exports'], (exports) => {
+                exports.default = { fromMeta: true };
+            });
+            window.define(id, () => ({ default: built }));
+
+            assert.deepEqual(window.require(id).default, { modulePrefix: ENGINE, analytics: { key: 'pk_123' } }, 'the engine gets the manifest config');
+
+            engine.config.analytics.key = 'changed later';
+            assert.strictEqual(window.require(id).default.analytics.key, 'pk_123', 'a copy: the module does not follow the entry');
+        });
+
+        test('an engine without a config gets no config module, and a module already required is left alone', function (assert) {
+            assert.false(defineConfigModule(normalizeRuntimeEngine(rawEngine({ name: '@acme/other-engine', config: undefined }))));
+            assert.false(hasModule('@acme/other-engine/config/environment'));
+
+            const id = `${ENGINE}/config/environment`;
+            window.define(id, () => ({ default: { modulePrefix: ENGINE, first: true } }));
+            window.require(id);
+
+            assert.false(defineConfigModule(normalizeRuntimeEngine(rawEngine({ config: { modulePrefix: ENGINE, second: true } }))), 'says the config is not in effect');
+            assert.true(window.require(id).default.first);
         });
 
         test('scripts load through script elements', async function (assert) {
@@ -480,6 +521,7 @@ module('Unit | Utility | runtime-engines', function (hooks) {
             assert.deepEqual(getRejectedRuntimeEngines(), []);
             assert.deepEqual(this.loaded, ['/engines-dist/@acme/widgets-engine/routes.js', '/engines-dist/@acme/widgets-engine/host-app.js']);
             assert.ok(this.doc.querySelector(`meta[name="${ENGINE}/config/environment"]`), 'config meta appended');
+            assert.deepEqual(window.require(`${ENGINE}/config/environment`).default, accepted[0].config, 'config module defined from the manifest');
             assert.deepEqual(accepted[0].messages, [['en-us', { widgets: { title: 'Widgets' } }]]);
             assert.true(buildMap(this.Router).log.includes('mount @acme/widgets-engine at console.widgets (/widgets)'), 'mounted');
         });

@@ -1,27 +1,20 @@
-> v0.4.0 ~ "Runtime engines for the Fleetbase Extensions Registry"
+> v0.4.3 ~ "Engine bundles without the console's translations"
 
 ---
 ## Highlights
 
-- **Runtime engines.** A console can mount a prebuilt extension engine at boot without being rebuilt. Installing an extension from the Extensions Registry no longer rebuilds the console: the installer fetches the release's prebuilt engine and the console picks it up on the next load. `utils/runtime-engines` reads `GET ~registry/v1/engines/runtime` (served by registry-bridge 0.3.0). It then:
-  - loads each engine's routes, host modules, config, asset bundle, extension loader and translations;
-  - mounts it inside the existing `console` route.
+- **A console build can keep its translations out of every lazy engine.** Each lazy engine's `engine-vendor.js` carried a full copy of `ember-intl/translations`, the console's merged strings for every locale: 7.7 MB per engine in console 0.9.2, 79,099 KB across its ten engines. The console never read the copies, because it defines the module itself first, but they were built, shipped and downloaded with each engine. The new build helper `lib/dedupe-engine-intl.js`, called once in the console's `ember-cli-build.js`, stops ember-intl under a lazy engine from building what the console already provides. The same ten files then come to 182 KB, and the console's `dist/` goes from 137,557 KB to 58,637 KB. `vendor.js` is unchanged.
+- **A release built with `build-engine-release` drops the copy too.** The release builder removes `ember-intl/translations` from the release's copy of the engine bundle and logs it, so a release cut from a console build that does not call the helper is small as well. A vroom-engine 0.1.1 release went from a 7,892 KB vendor file to 30 KB, and from 2,824 KB to 496 KB as a tarball.
 
-  An engine that needs modules the console doesn't have is refused and logged, never half-mounted. See `docs/runtime-engines.md`. ([#99](https://github.com/fleetbase/ember-core/pull/99))
-- **Engine release tooling** for publishers and the installer:
-  - `fleetbase-build-engine-release` turns a built engine into a runtime release (`manifest.json`, `routes.js`, `host-app.js`, `extension.js`, `translations.json`);
-  - `fleetbase-check-engine-compat` checks a release against a console's module list;
-  - `fleetbase-host-modules` writes the console's module list (`host-modules.json`), which the installer uses for that check.
-
-  Integration engines with no routes release too.
-- **Installed-extension loading** (`loadInstalledExtensions`, the extension manager) lists runtime engines after the built-in ones, so a built-in engine always wins. The cached extension list is keyed on the runtime engines' names and versions, so an install, update or removal refreshes it.
+See "Keeping ember-intl out of engine bundles" in `docs/runtime-engines.md`.
 
 ---
 ## Upgrading
 
-Ship this version together with the console's runtime-engine initializers (`load-runtime-engines`, `register-runtime-engines`) in fleetbase v0.9.0. Consoles without those initializers behave exactly as on 0.3.x: nothing calls the new code.
+No changes needed. Releases built against 0.4.0, 0.4.1 and 0.4.2 load on 0.4.3. A release built with 0.4.3 needs nothing new from the console: the modules it leaves out are ones every console defines.
 
-Extensions that ship prebuilt engine releases need nothing from this package at runtime. The bins are for building and checking releases (the Fleetbase CLI 2.0 calls them).
+- A console gets the smaller build by calling the helper after `new EmberApp(…)`: `require('@fleetbase/ember-core/lib/dedupe-engine-intl')(app)`. Without the call it builds as before.
+- A published extension keeps its size until it is built and published again with 0.4.3.
 
 ---
 ## Need help?

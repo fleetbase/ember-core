@@ -11,12 +11,18 @@ Copying `engines-dist/<name>/` into a console that was built without the engine 
 | Router mount | generated `app/router.js` | `runtime.mount` in `manifest.json` | wrap the generated router map's DSL callback and add `mount()` inside the existing `console` route (or before `catch` for root mounts). A second `Router.map()` that declares `console` again replaces that route's children, so it can't be used. |
 | Engine route map (`<name>/routes`) | host `vendor.js` | `routes.js` | evaluated before boot |
 | Engine `app/` tree re-exported as `@fleetbase/console/*` (models, adapters, components…) | host app bundle | `host-app.js` | evaluated before boot; a module is only defined when the host doesn't already define that name |
-| Engine config | `<meta name="<name>/config/environment">` | `runtime.config` | meta tag appended before boot |
+| Engine config | `<meta name="<name>/config/environment">` | `runtime.config` | meta tag appended before boot, and `<name>/config/environment` defined from the manifest entry's `config` and required, so the manifest decides the engine's config (see below) |
 | Asset-manifest bundle | `<meta name="@fleetbase/console/config/asset-manifest">` | `runtime.bundle` (paths relative to the release) | `assetLoader.pushManifest()` after `load-asset-manifest` |
 | `addon/extension.js` loader | `app/extensions/<route>.js` + `EXTENSION_LOADERS` | `extension.js` (standalone `<name>/extension`) | the extension manager falls back to a runtime loader |
 | Translations | merged into host `ember-intl/translations` | `translations.json` | `intl.addTranslations()` at instance boot |
 
 The engine's own copy of `ember-intl/translations` inside `engine-vendor.js` does nothing. loader.js ignores a `define()` of a module that has already been instantiated.
+
+### Engine config and instance settings
+
+A build-time engine reads values from the console build's environment in its `config/environment.js` (an analytics key, a price id). A release built for the registry has none of them, and they differ between instances. So the engine's config at runtime is the manifest entry's `config`, not the copy inside the bundle: the API sends what the engine was built with plus the settings its instance gives it (registry-bridge's `REGISTRY_RUNTIME_ENGINES_CONFIG`).
+
+The bundle defines `<name>/config/environment` twice when it loads: a reader of the meta tag in `engine.js`, then the built values in `config/environment-<hash>.js`, which used to win. `defineConfigModule()` defines the module from the manifest entry before boot and requires it, and loader.js then ignores both later definitions. The manifest is public and read before sign-in, so it must hold only values a browser may see.
 
 ## Boot sequence
 
@@ -28,7 +34,7 @@ The engine's own copy of `ember-intl/translations` inside `engine-vendor.js` doe
    4. appends the config meta, loads `routes.js` and `host-app.js` with script elements (no eval, so a strict CSP keeps working), and fetches `translations.json`.
    5. wraps the router map.
 3. `register-runtime-engines` (console instance-initializer, after `load-asset-manifest` and before `load-extensions`) pushes the bundles, adds the translations and registers the extension loaders.
-4. `loadInstalledExtensions(core, getRuntimeEngines())` lists runtime engines after the build-time ones. If the build already has an engine, its build-time entry wins. The localStorage extensions cache is keyed on the runtime list's signature (`name@version,…`), so an install, update or removal invalidates it.
+4. `loadInstalledExtensions(core, getRuntimeEngines())` lists runtime engines after the build-time ones. If the build already has an engine, its build-time entry wins. An engine whose entry has `scope: "organization"` is listed only when it is core, admin-configured or installed for the signed-in organization (`GET ~registry/v1/engines`), like a build-time engine; every other runtime engine is on for the whole instance. The localStorage extensions cache is keyed on the runtime list's signature (`name@version,…`), so an install, update or removal invalidates it.
 
 ## Runtime manifest (`GET ~registry/v1/engines/runtime`)
 
@@ -52,7 +58,7 @@ The engine's own copy of `ember-intl/translations` inside `engine-vendor.js` doe
 }
 ```
 
-Each entry is the release's `manifest.json` `runtime` block plus `name`, `version`, `baseUrl` and `manifest`. Relative paths resolve against `baseUrl`. `extension` is either the standalone module's path, `true` (load the bundle and require `<name>/extension` from it), or `false` (the engine has no extension). An optional `requires` array inlines the module list, which saves the browser fetching `manifest.json`. The endpoint has to answer signed-out requests. The route map is built once at boot, before anyone signs in.
+Each entry is the release's `manifest.json` `runtime` block plus `name`, `version`, `baseUrl` and `manifest`. Relative paths resolve against `baseUrl`. `extension` is either the standalone module's path, `true` (load the bundle and require `<name>/extension` from it), or `false` (the engine has no extension). An optional `requires` array inlines the module list, which saves the browser fetching `manifest.json`. An optional `scope` is `"instance"` (the default) or `"organization"`: an API that ships its extensions for everyone, such as Fleetbase Cloud, sends `"organization"`, and an organization's install decides who gets the engine. The engine's routes are mounted either way. The endpoint has to answer signed-out requests. The route map is built once at boot, before anyone signs in.
 
 ## Building a release
 
@@ -70,7 +76,23 @@ The console checkout must have the engine installed. The tool writes `<out>/<nam
 - `requires.modules`: every host module the bundle imports or aliases. `requires.aliases` is the subset that comes from `define.alias()`. `requires.unresolved` lists names the build host didn't define either; Pallet has five such dangling references. Those can never be resolved and are never needed, so they are not checked.
 - `files`: the sha256 of every file
 
+The copied bundle loses `ember-intl/translations` when it has one. That module is the console's merged strings for every locale, and a console build that does not call `lib/dedupe-engine-intl` (below) puts a full copy of it, several megabytes, into each lazy engine's `engine-vendor.js`. The host always defines the module first and loader.js keeps the first definition, so the copy was never used. The engine's own strings travel in `translations.json`.
+
 The build refuses an engine that adds initializers to the host, because a runtime engine can't run them. It also leaves out an `app/` file that compiled to another addon's module of the same name. Pallet 0.0.2 has seven of these (copies of storefront and starter files in its `app/`); shipping them would replace storefront's modules in a host that has storefront.
+
+## Keeping ember-intl out of engine bundles
+
+ember-engines leaves a shared addon out of a lazy engine when the engine's instance and the host's return the same `cacheKeyForTree`. ember-intl (6.3.2) overrides that key and derives it from the engine it sits in, so the two never match, and every lazy engine builds ember-intl's whole addon tree, the console's merged translations included, into its `engine-vendor.js`. In console 0.9.2 that was 7.7 MB in each of ten engines.
+
+A console calls the helper once in `ember-cli-build.js`, between `new EmberApp(…)` and `app.toTree()`:
+
+```js
+const dedupeEngineIntl = require('@fleetbase/ember-core/lib/dedupe-engine-intl');
+
+dedupeEngineIntl(app);
+```
+
+It stops every ember-intl instance under a lazy engine from building its `addon` and `public` trees, which the host provides, and keeps the `app` tree that re-exports the helpers and the service into the engine's namespace. The host's `vendor.js` does not change. A release cut from such a build needs `ember-intl/helpers/*`, `ember-intl/services/intl` and `ember-intl/-private/utils/missing-message` from the host, which every console defines.
 
 ## Compatibility and the version pin
 

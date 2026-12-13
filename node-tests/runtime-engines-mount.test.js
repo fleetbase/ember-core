@@ -20,6 +20,9 @@
  * fleetbase.config.json are served; every other API call is a 404), which is
  * enough to prove the mount: route map, host modules, asset manifest, config
  * meta, translations, extension setup and loading the engine itself.
+ *
+ * The stub API adds a setting to the engine's config, as an instance does for its
+ * runtime engines. The loaded engine must see it, not only what it was built with.
  */
 
 const test = require('node:test');
@@ -98,6 +101,7 @@ const inspect = (name, mount, translationKey) => `(async () => {
         extensionModule: !!window.requirejs.entries[${JSON.stringify(`${name}/extension`)}],
         translated: ${translationKey ? `intl.exists(${JSON.stringify(translationKey)}, 'en-us')` : 'null'},
         engineLoaded: null,
+        engineConfig: null,
     };
     try {
         result.recognized = instance.lookup('service:router').recognize('/' + ${JSON.stringify(mount.replace(/^console\./, ''))}).name;
@@ -108,6 +112,7 @@ const inspect = (name, mount, translationKey) => `(async () => {
         try {
             const engine = await extensions.loadEngine(${JSON.stringify(name)});
             result.engineLoaded = engine.resolveRegistration('config:environment').modulePrefix;
+            result.engineConfig = require(${JSON.stringify(`${name}/config/environment`)}).default;
         } catch (error) {
             result.engineLoaded = 'error: ' + error.message;
         }
@@ -130,6 +135,9 @@ function firstTranslationKey(releaseDir) {
     return walk(messages, '');
 }
 
+/** A setting the instance gives the engine: not in the release, and one built value replaced. */
+const INSTANCE_SETTINGS = { instanceSettings: { analytics: { key: 'pk_from_the_instance' } }, environment: 'from-the-instance' };
+
 function runtimeEntry(manifest, origin, extra = {}) {
     return { ...manifest.runtime, name: manifest.name, version: manifest.version, baseUrl: `${origin}/engines-dist/${manifest.name}/`, manifest: 'manifest.json', ...extra };
 }
@@ -144,7 +152,12 @@ test('a prebuilt engine mounts into a console built without it', { skip: skip ??
         releaseDir: RELEASE,
         inject: overlay(),
         runtimeManifest: (origin) => ({
-            engines: [runtimeEntry(manifest, origin, mode === 'incompatible' ? { requires: ['@fleetbase/ember-ui/components/not-in-any-console'] } : {})],
+            engines: [
+                runtimeEntry(manifest, origin, {
+                    config: { ...manifest.runtime.config, ...INSTANCE_SETTINGS },
+                    ...(mode === 'incompatible' ? { requires: ['@fleetbase/ember-ui/components/not-in-any-console'] } : {}),
+                }),
+            ],
         }),
     });
     const browser = await launchChrome(CHROME);
@@ -172,6 +185,11 @@ test('a prebuilt engine mounts into a console built without it', { skip: skip ??
         assert.ok(result.extensionModule, 'extension module loaded and run');
         assert.notEqual(result.translated, false, 'its translations are in ember-intl');
         assert.equal(result.engineLoaded, manifest.name, 'the engine bundle loads and boots');
+        assert.deepEqual(
+            result.engineConfig,
+            { ...manifest.runtime.config, ...INSTANCE_SETTINGS },
+            "the engine's config is the manifest's: what it was built with plus the instance's settings, not the bundle's own copy"
+        );
         assert.deepEqual(
             logs.filter((line) => line.includes(manifest.name) && /error|No loader registered|exception/i.test(line)),
             [],
