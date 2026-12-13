@@ -170,7 +170,7 @@ export function normalizeSplit(split) {
 }
 
 /**
- * Where a window sits when snapped (D): halves, thirds, two thirds and quarters
+ * Where a window sits when snapped (D): halves (side by side or stacked), thirds, two thirds and quarters
  * of the content area. A window with no zone fills it.
  *
  * @type {String[]}
@@ -183,6 +183,8 @@ export const WINDOW_ZONES = [
     'right-third',
     'left-two-thirds',
     'right-two-thirds',
+    'top-half',
+    'bottom-half',
     'top-left',
     'top-right',
     'bottom-left',
