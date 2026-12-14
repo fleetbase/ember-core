@@ -74,7 +74,9 @@ export default class UrlSearchParamsService extends Service {
     /**
      * Sets or updates a query parameter in the URL search parameters.
      *
-     * If the value is an object or array, it will be stringified to JSON.
+     * If the value is an object or array, it will be stringified to JSON. The
+     * value is stored as is: `URLSearchParams` percent-encodes it once when the
+     * URL is built, and `getParam` returns it decoded.
      *
      * @param {string} key - The name of the query parameter to set.
      * @param {*} value - The value of the query parameter.
@@ -83,11 +85,9 @@ export default class UrlSearchParamsService extends Service {
     setParam(key, value) {
         if (typeof value === 'object') {
             value = JSON.stringify(value);
-        } else {
-            value = encodeURIComponent(value);
         }
 
-        this.urlParams.set(key, value);
+        this.urlParams.set(key, String(value));
 
         return this;
     }
