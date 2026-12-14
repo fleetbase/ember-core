@@ -1,7 +1,7 @@
 import Service, { inject as service } from '@ember/service';
 import { tracked } from '@glimmer/tracking';
 import { isBlank } from '@ember/utils';
-import { later } from '@ember/runloop';
+import { later, cancel } from '@ember/runloop';
 import { debug } from '@ember/debug';
 import toBoolean from '../utils/to-boolean';
 import config from 'ember-get-config';
@@ -567,11 +567,40 @@ export default class SocketService extends Service {
     // Channel helpers
     // -------------------------------------------------------------------------
 
+    /**
+     * Subscribes to a channel (after a short delay) and calls `callback` with
+     * each message published on it.
+     *
+     * Resolves with a handle whose `close()` stops this listener only: other
+     * listeners on the same channel, from this or another engine, keep receiving
+     * messages, and the channel is unsubscribed once nothing listens to it any
+     * more. Closing the handle before the subscription is made cancels it.
+     *
+     * @param {String} channelId
+     * @param {Function} callback
+     * @return {Promise<{channelId: String, channel: Object|null, closed: Boolean, close: Function}>}
+     */
     async listen(channelId, callback) {
-        later(
+        const handle = {
+            channelId,
+            channel: null,
+            consumer: null,
+            closed: false,
+            timer: null,
+            close: () => this.closeChannel(handle),
+        };
+
+        handle.timer = later(
             this,
             async () => {
+                // Closing the handle cancels this timer, so the handle is open here.
+                handle.timer = null;
+
                 const channel = this.socket.subscribe(channelId);
+                handle.channel = channel;
+                // A consumer of its own, so this listener can be stopped without
+                // closing the channel for every other listener on it.
+                handle.consumer = typeof channel.createConsumer === 'function' ? channel.createConsumer() : null;
 
                 // Track channel
                 // Reassigned rather than mutated so the tracked property invalidates.
@@ -582,7 +611,11 @@ export default class SocketService extends Service {
 
                 // Listen for channel subscription
                 (async () => {
-                    for await (let output of channel) {
+                    for await (let output of handle.consumer ?? channel) {
+                        if (handle.closed) {
+                            break;
+                        }
+
                         if (typeof callback === 'function') {
                             callback(output);
                         }
@@ -591,8 +624,59 @@ export default class SocketService extends Service {
             },
             300
         );
+
+        return handle;
     }
 
+    /**
+     * Stops one listener started with `listen`, given the handle `listen`
+     * resolved with. The channel itself is closed only when no other listener
+     * tracked by this service, and no other consumer on the client, still uses it.
+     *
+     * @param {Object} handle
+     * @return {Boolean} whether the handle was open
+     */
+    closeChannel(handle) {
+        if (!handle || handle.closed) {
+            return false;
+        }
+
+        handle.closed = true;
+
+        if (handle.timer) {
+            cancel(handle.timer);
+            handle.timer = null;
+        }
+
+        const { channel, consumer } = handle;
+        if (!channel) {
+            return true;
+        }
+
+        this.channels = this.channels.filter((tracked) => tracked !== channel);
+
+        // A channel that hands out consumers (every SocketCluster channel does)
+        // also reports who else still reads it.
+        let otherConsumers = 0;
+        if (consumer) {
+            channel.killOutputConsumer(consumer.id);
+            otherConsumers = channel.getOutputConsumerStatsList().length;
+        }
+
+        const stillListened = this.channels.some((tracked) => tracked.name === channel.name);
+
+        if (!stillListened && otherConsumers === 0) {
+            channel.close();
+        }
+
+        return true;
+    }
+
+    /**
+     * Closes every channel opened through `listen`, by any caller: this is the
+     * shared console service, so that includes other engines' channels. To stop
+     * only your own listener, call `close()` on the handle `listen` resolved with.
+     */
     closeChannels() {
         for (let i = 0; i < this.channels.length; i++) {
             const channel = this.channels[i];

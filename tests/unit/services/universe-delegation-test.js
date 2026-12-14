@@ -183,12 +183,10 @@ module('Unit | Service | universe (delegation)', function (hooks) {
             assert.deepEqual(this.lastCall().args, ['fleet-ops', { version: '1.0.0' }]);
         });
 
-        test('afterBoot forwards', function (assert) {
-            const callback = () => {};
+        test('afterBoot waits on the extension manager boot', function (assert) {
+            this.service.afterBoot(() => {});
 
-            this.service.afterBoot(callback);
-
-            assert.deepEqual(this.lastCall(), { service: 'extension', method: 'afterBoot', args: [callback] });
+            assert.deepEqual(this.lastCall(), { service: 'extension', method: 'waitForBoot', args: [] });
         });
     });
 
