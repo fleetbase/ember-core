@@ -466,6 +466,7 @@ export default class WorkspaceService extends Service.extend(Evented) {
     #pendingFocus = null;
     #needsAdopt = false;
     #liveOverlays = new Map();
+    #splitUrls = [];
     #restorers = new Map();
     #home = null;
     /** Query results by tab, model and query, reused while switching back to a tab (`#installQueryCache`). */
@@ -1042,11 +1043,54 @@ export default class WorkspaceService extends Service.extend(Evented) {
         if (!tab || !isPath(url)) {
             return null;
         }
+        url = this.splitUrlFor(url);
 
         tab.split = normalizeSplit({ url, title, ratio: ratio ?? tab.split?.ratio, focus: 'split' });
         this.trigger('split.opened', tab);
         this.#changed(this.activeWorkspace);
         return tab.split;
+    }
+
+    /**
+     * Let a page say what it opens as in a split pane. A map page draws on the map
+     * behind the windows, so a pane can't show it: Fleet-Ops' orders map, say, opens
+     * as the orders table instead. `rewrite(url)` returns the URL to open, or nothing
+     * to leave it.
+     *
+     * @method registerSplitUrl
+     * @param {Function} rewrite
+     * @returns {Function} Unregisters it
+     */
+    registerSplitUrl(rewrite) {
+        if (typeof rewrite !== 'function') {
+            return () => {};
+        }
+        this.#splitUrls.push(rewrite);
+        return () => {
+            this.#splitUrls = this.#splitUrls.filter((entry) => entry !== rewrite);
+        };
+    }
+
+    /**
+     * The URL a page opens at in a split pane, after every registered rewrite.
+     *
+     * @method splitUrlFor
+     * @param {String} url
+     * @returns {String}
+     */
+    splitUrlFor(url) {
+        let result = url;
+        for (const rewrite of this.#splitUrls) {
+            try {
+                const next = rewrite(result);
+                if (isPath(next)) {
+                    result = next;
+                }
+            } catch (_) {
+                // A rewrite that fails leaves the URL as it was.
+            }
+        }
+        return result;
     }
 
     /**

@@ -1764,6 +1764,21 @@ module('Unit | Service | workspace', function (hooks) {
             assert.strictEqual(service.activeTab.split.title, null);
         });
 
+        test('a registered split URL rewrite decides what a page opens as in a split', async function (assert) {
+            const service = await this.boot();
+            const unregister = service.registerSplitUrl((url) => (url.startsWith('/fleet-ops') ? '/fleet-ops?layout=table' : undefined));
+            service.registerSplitUrl(() => {
+                throw new Error('broken');
+            });
+            service.registerSplitUrl(() => 'not a path');
+
+            assert.strictEqual(service.openSplit('/fleet-ops?layout=map').url, '/fleet-ops?layout=table');
+            assert.strictEqual(service.splitUrlFor('/iam'), '/iam', 'other pages are left alone');
+            unregister();
+            assert.strictEqual(service.splitUrlFor('/fleet-ops'), '/fleet-ops');
+            assert.strictEqual(typeof service.registerSplitUrl(null), 'function');
+        });
+
         test('openSplit refuses without an active tab or a path', async function (assert) {
             const service = this.owner.lookup('service:workspace');
             assert.strictEqual(service.openSplit('/iam'), null, 'no tab yet');
