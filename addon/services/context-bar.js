@@ -164,7 +164,7 @@ export default class ContextBarService extends Service {
                 continue;
             }
 
-            const crumb = { label: titles.get(name) ?? titles.get(`${name}.index`) ?? humanizeRouteSegment(name), route: name };
+            const crumb = { label: this.#virtualTitle(info) ?? titles.get(name) ?? titles.get(`${name}.index`) ?? humanizeRouteSegment(name), route: name };
             if (models.length) {
                 crumb.models = [...models];
             }
@@ -245,6 +245,41 @@ export default class ContextBarService extends Service {
         if (!this.#chipsSetInTransition) {
             this._chips = [];
         }
+    }
+
+    /**
+     * The title of the menu item a virtual route renders (`console.admin.virtual`,
+     * `console.virtual`, ...). Every extension page shares the route, so the
+     * route alone names none of them: the item is the one whose slug is the
+     * route's `slug` param, and whose view is the `view` query param when one is
+     * given (an admin panel's items share the panel's slug), else the first.
+     */
+    #virtualTitle(info) {
+        const slug = info?.params?.slug;
+        if (!info?.name?.endsWith('.virtual') || !slug) {
+            return null;
+        }
+
+        const view = info.queryParams?.view;
+        const registries = this.universe.registryService?.registries;
+        if (!registries) {
+            return null;
+        }
+
+        let first = null;
+        for (const section of registries.values()) {
+            for (const item of section?.['menu-item'] ?? []) {
+                if (item?.slug !== slug || !item.title || item._isShortcut) {
+                    continue;
+                }
+                if (!view || item.view === view) {
+                    return item.title;
+                }
+                first ??= item.title;
+            }
+        }
+
+        return view ? first : null;
     }
 
     /**
