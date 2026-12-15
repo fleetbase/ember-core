@@ -89,6 +89,7 @@ export default class ContextBarService extends Service {
 
     @tracked _crumbs = null;
     @tracked _chips = [];
+    @tracked _scopes = [];
 
     #transitioning = false;
     #crumbsSetInTransition = false;
@@ -170,9 +171,32 @@ export default class ContextBarService extends Service {
             }
 
             crumbs.push(crumb);
+
+            const scope = this.#scopeCrumb(name);
+            if (scope) {
+                crumbs.push(scope);
+            }
         }
 
         return crumbs;
+    }
+
+    /**
+     * Add a crumb after a route's own crumb on every page beneath it: what an engine's pages are scoped to, such
+     * as Storefront's active store (Storefront › Fleetbase Market › Products). The provider is read each time the
+     * crumbs are, so it may return tracked state; it returns a crumb (a `menu` makes it a switcher) or null.
+     *
+     * @method registerScope
+     * @param {String} routeName The route whose crumb the scope follows (e.g. `console.storefront`)
+     * @param {Function} provider Returns `{ label, menu?, route?, models? }` or null
+     * @returns {Function} Removes the scope
+     */
+    registerScope(routeName, provider) {
+        const entry = { routeName, provider };
+        this._scopes = [...this._scopes.filter((scope) => scope.routeName !== routeName), entry];
+        return () => {
+            this._scopes = this._scopes.filter((scope) => scope !== entry);
+        };
     }
 
     /**
@@ -244,6 +268,18 @@ export default class ContextBarService extends Service {
 
         if (!this.#chipsSetInTransition) {
             this._chips = [];
+        }
+    }
+
+    #scopeCrumb(routeName) {
+        const scope = this._scopes.find((entry) => entry.routeName === routeName);
+        if (!scope) {
+            return null;
+        }
+        try {
+            return normalizeCrumb(scope.provider());
+        } catch {
+            return null;
         }
     }
 
