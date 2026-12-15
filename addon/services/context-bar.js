@@ -337,6 +337,10 @@ export default class ContextBarService extends Service {
             for (const section of registries.values()) {
                 (section?.['menu-item'] ?? []).forEach(add);
             }
+            // A module's pages in its menu panels (the dock flyout's), e.g. a settings page's own name.
+            for (const section of registries.values()) {
+                (section?.['menu-panel'] ?? []).forEach((panel) => (panel?.items ?? []).forEach(add));
+            }
         }
 
         return titles;
