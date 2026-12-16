@@ -1,7 +1,7 @@
 import { module, test } from 'qunit';
 import { setupTest } from 'dummy/tests/helpers';
 import Service from '@ember/service';
-import SessionService from '@fleetbase/ember-core/services/session';
+import SessionService, { USER_RETRY_DELAYS, RECONNECTING_MESSAGE, isServerUnreachable } from '@fleetbase/ember-core/services/session';
 
 /**
  * The session flows: post-authentication redirect, current-user loading, and
@@ -253,6 +253,150 @@ module('Unit | Service | session (flows)', function (hooks) {
             await assert.rejects(this.service.promiseCurrentUser());
 
             assert.deepEqual(messages, ['Session authentication failed...'], 'rather than showing "undefined" to the user');
+        });
+    });
+
+    module('isServerUnreachable', function () {
+        function withStatus(status) {
+            const error = new Error(`HTTP ${status}`);
+            error.status = status;
+            return error;
+        }
+
+        test('5xx, 429 and 408 mean the server could not answer', function (assert) {
+            for (const status of [500, 502, 503, 504, 429, 408, '503']) {
+                assert.true(isServerUnreachable(withStatus(status)), String(status));
+            }
+        });
+
+        test('a rejection is not unreachable', function (assert) {
+            for (const status of [400, 401, 403, 404, 422]) {
+                assert.false(isServerUnreachable(withStatus(status)), String(status));
+            }
+        });
+
+        test('an adapter error carries the status in its errors', function (assert) {
+            assert.true(isServerUnreachable({ errors: [{ status: '502' }] }));
+            assert.false(isServerUnreachable({ errors: [{ status: '401' }] }));
+        });
+
+        test('aborts, timeouts and fetch network failures are unreachable', function (assert) {
+            assert.true(isServerUnreachable({ code: 'AbortError' }));
+            assert.true(isServerUnreachable({ code: 'TimeoutError' }));
+            assert.true(isServerUnreachable(new TypeError('Failed to fetch')), 'Chrome');
+            assert.true(isServerUnreachable(new TypeError('Load failed')), 'Safari');
+            assert.true(isServerUnreachable(new TypeError('NetworkError when attempting to fetch resource.')), 'Firefox');
+        });
+
+        test('anything else is not', function (assert) {
+            assert.false(isServerUnreachable(null));
+            assert.false(isServerUnreachable(undefined));
+            assert.false(isServerUnreachable(new TypeError('x is not a function')));
+            assert.false(isServerUnreachable(new Error('Failed to fetch')), 'only a TypeError is fetch’s own');
+            assert.false(isServerUnreachable(Object.assign(new TypeError(), { message: undefined })));
+            assert.false(isServerUnreachable({}));
+        });
+    });
+
+    module('promiseCurrentUser while the server cannot be reached', function (hooks) {
+        hooks.beforeEach(function () {
+            this.delays = [...USER_RETRY_DELAYS];
+            USER_RETRY_DELAYS.fill(0);
+            this.service.session.isAuthenticated = true;
+
+            // Each call takes the next outcome: an Error rejects, anything else resolves.
+            this.outcomes = [];
+            this.attempts = 0;
+            this.owner.lookup('service:current-user').promiseUser = () => {
+                this.attempts += 1;
+                const next = this.outcomes.shift();
+                if (this.onAttempt) {
+                    this.onAttempt(this.attempts);
+                }
+                return next instanceof Error ? Promise.reject(next) : Promise.resolve(next);
+            };
+
+            this.unreachable = (status = 503) => Object.assign(new Error(`HTTP ${status}`), { status });
+        });
+
+        hooks.afterEach(function () {
+            USER_RETRY_DELAYS.splice(0, USER_RETRY_DELAYS.length, ...this.delays);
+            document.querySelector('#boot-loader')?.remove();
+        });
+
+        test('it backs off up to 15 seconds between attempts', function (assert) {
+            assert.deepEqual(this.delays, [1000, 2000, 4000, 8000, 15000]);
+            assert.strictEqual(RECONNECTING_MESSAGE, 'Can’t reach the server · retrying…');
+        });
+
+        test('it retries until the server answers, then returns the user without signing out', async function (assert) {
+            this.outcomes = [
+                this.unreachable(503),
+                new TypeError('Failed to fetch'),
+                this.unreachable(429),
+                this.unreachable(408),
+                this.unreachable(500),
+                this.unreachable(502),
+                { id: 'user-1' },
+            ];
+
+            assert.deepEqual(await this.service.promiseCurrentUser(), { id: 'user-1' });
+            assert.strictEqual(this.attempts, 7, 'past the last delay, which repeats');
+            assert.strictEqual(this.invalidations, 0);
+        });
+
+        test('the startup loader says so meanwhile, and gets its text back', async function (assert) {
+            const loader = document.createElement('div');
+            loader.id = 'boot-loader';
+            loader.innerHTML = '<span class="loading-message">Loading…</span>';
+            document.body.appendChild(loader);
+            const message = loader.querySelector('.loading-message');
+            const seen = [];
+            this.onAttempt = () => seen.push(message.textContent);
+            this.outcomes = [this.unreachable(), this.unreachable(), { id: 'user-1' }];
+
+            await this.service.promiseCurrentUser();
+
+            assert.deepEqual(seen, ['Loading…', RECONNECTING_MESSAGE, RECONNECTING_MESSAGE]);
+            assert.strictEqual(message.textContent, 'Loading…');
+        });
+
+        test('with no startup loader an overlay says so, and is removed', async function (assert) {
+            const seen = [];
+            this.onAttempt = () => seen.push(document.querySelectorAll('.overloader').length);
+            const before = document.querySelectorAll('.overloader').length;
+            this.outcomes = [this.unreachable(), this.unreachable(), { id: 'user-1' }];
+
+            await this.service.promiseCurrentUser();
+
+            assert.deepEqual(seen, [before, before + 1, before + 1], 'one overlay, not one per attempt');
+            assert.strictEqual(document.querySelectorAll('.overloader').length, before);
+        });
+
+        test('a rejection after retries signs out', async function (assert) {
+            const rejected = Object.assign(new Error('Unauthenticated'), { status: 401 });
+            this.outcomes = [this.unreachable(), rejected];
+            let aborted = 0;
+
+            await assert.rejects(this.service.promiseCurrentUser({ abort: () => (aborted += 1) }), /Unauthenticated/);
+            assert.strictEqual(this.attempts, 2);
+            assert.strictEqual(aborted, 1);
+            assert.strictEqual(this.invalidations, 1);
+        });
+
+        test('an aborted transition stops retrying', async function (assert) {
+            this.outcomes = [this.unreachable()];
+
+            await assert.rejects(this.service.promiseCurrentUser({ isAborted: true, abort() {} }), /HTTP 503/);
+            assert.strictEqual(this.attempts, 1);
+        });
+
+        test('a session signed out meanwhile stops retrying', async function (assert) {
+            this.service.session.isAuthenticated = false;
+            this.outcomes = [this.unreachable()];
+
+            await assert.rejects(this.service.promiseCurrentUser(), /HTTP 503/);
+            assert.strictEqual(this.attempts, 1);
         });
     });
 });

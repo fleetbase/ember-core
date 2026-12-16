@@ -4,9 +4,12 @@ import Service from '@ember/service';
 import Evented from '@ember/object/evented';
 import { tracked } from '@glimmer/tracking';
 import { settled } from '@ember/test-helpers';
+import { run } from '@ember/runloop';
 import {
     MAX_TABS,
     CACHE_KEY,
+    CACHE_STORAGE_PREFIX,
+    CACHE_WRITE_DELAY,
     SYNC_DELAY,
     DEFAULT_WORKSPACE_NAME,
     TAB_STATUSES,
@@ -31,8 +34,31 @@ import {
 /**
  * The workspace service keeps taskbar tabs in named workspaces. Tests drive a
  * stub router (fire `visit()` to simulate a transition), a stub fetch service
- * that records calls, an in-memory app cache and a stub overlay stack.
+ * that records calls, an in-memory app cache (where the local copy used to live,
+ * read once to migrate) and a stub overlay stack. The local copy itself is the
+ * `fleetbase:workspaces:<user>:<company>` localStorage entry (`STORAGE_KEY`).
  */
+
+const STORAGE_KEY = 'fleetbase:workspaces:user-1:company-1';
+
+/** Makes localStorage reads and writes throw until the returned function is called. */
+function breakStorage({ reads = true, writes = true } = {}) {
+    const { getItem, setItem } = Storage.prototype;
+    if (reads) {
+        Storage.prototype.getItem = function () {
+            throw new Error('storage');
+        };
+    }
+    if (writes) {
+        Storage.prototype.setItem = function () {
+            throw new Error('quota');
+        };
+    }
+    return () => {
+        Storage.prototype.getItem = getItem;
+        Storage.prototype.setItem = setItem;
+    };
+}
 
 function routeInfo(name, params = {}, queryParams = {}) {
     const parts = name.split('.');
@@ -153,6 +179,7 @@ class AppCacheStub extends Service {
     store = new Map();
     throwOnGet = false;
     throwOnSet = false;
+    cachePrefix = 'user-1:company-1:';
 
     get(key, fallback = null) {
         if (this.throwOnGet) throw new Error('storage');
@@ -161,7 +188,11 @@ class AppCacheStub extends Service {
 
     set(key, value) {
         if (this.throwOnSet) throw new Error('quota');
-        this.store.set(key, JSON.stringify(value));
+        if (value === undefined) {
+            this.store.delete(key);
+        } else {
+            this.store.set(key, JSON.stringify(value));
+        }
         return this;
     }
 }
@@ -297,12 +328,28 @@ module('Unit | Service | workspace', function (hooks) {
             return this.service;
         };
 
-        this.cached = () => this.cache.get(CACHE_KEY);
+        window.localStorage.removeItem(STORAGE_KEY);
+
+        /** Seeds the local copy, as a previous session left it. */
+        this.seed = (value) => window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value));
+
+        /** The local copy, with any coalesced write still pending written first. */
+        this.cached = () => {
+            this.owner.lookup('service:workspace').flushCache();
+            const stored = window.localStorage.getItem(STORAGE_KEY);
+            return stored ? JSON.parse(stored) : null;
+        };
+    });
+
+    hooks.afterEach(function () {
+        window.localStorage.removeItem(STORAGE_KEY);
     });
 
     test('exports', function (assert) {
         assert.strictEqual(MAX_TABS, 12);
         assert.strictEqual(CACHE_KEY, 'workspaces');
+        assert.strictEqual(CACHE_STORAGE_PREFIX, 'fleetbase:workspaces:');
+        assert.strictEqual(CACHE_WRITE_DELAY, 250);
         assert.strictEqual(SYNC_DELAY, 800);
         assert.strictEqual(DEFAULT_WORKSPACE_NAME, 'Workspace');
         assert.strictEqual(MAX_WORKSPACES, 24);
@@ -460,7 +507,7 @@ module('Unit | Service | workspace', function (hooks) {
         });
 
         test('the cache is applied before the server answers', async function (assert) {
-            this.cache.set(CACHE_KEY, {
+            this.seed({
                 activeWorkspaceId: 'w2',
                 dirty: false,
                 workspaces: [
@@ -488,7 +535,7 @@ module('Unit | Service | workspace', function (hooks) {
         });
 
         test('the server wins over a clean cache', async function (assert) {
-            this.cache.set(CACHE_KEY, { activeWorkspaceId: 'w1', dirty: false, workspaces: [{ id: 'w1', name: 'Stale', isDefault: true, tabs: [] }] });
+            this.seed({ activeWorkspaceId: 'w1', dirty: false, workspaces: [{ id: 'w1', name: 'Stale', isDefault: true, tabs: [] }] });
             this.fetch.getResponse = {
                 workspaces: [
                     serverWorkspace('w1', 'Fresh', [tabJSON('a', '/iam')], { is_default: true }),
@@ -615,7 +662,7 @@ module('Unit | Service | workspace', function (hooks) {
         });
 
         test('restoring before the first transition adopts the page instead of overwriting the saved tab', async function (assert) {
-            this.cache.set(CACHE_KEY, { workspaces: [{ id: 'w1', isDefault: true, activeTabId: 'a', tabs: [tabJSON('a', '/fleet-ops')] }] });
+            this.seed({ workspaces: [{ id: 'w1', isDefault: true, activeTabId: 'a', tabs: [tabJSON('a', '/fleet-ops')] }] });
             this.fetch.getError = new Error('offline');
             this.router.currentRouteName = null;
             this.router.currentURL = null;
@@ -634,7 +681,7 @@ module('Unit | Service | workspace', function (hooks) {
         });
 
         test('a dirty cache wins and is pushed to the server', async function (assert) {
-            this.cache.set(CACHE_KEY, {
+            this.seed({
                 activeWorkspaceId: 'local-ops',
                 dirty: true,
                 workspaces: [
@@ -670,12 +717,16 @@ module('Unit | Service | workspace', function (hooks) {
                 this.fetch.of('delete').map(([, path]) => path),
                 ['workspaces/gone']
             );
-            assert.strictEqual(this.fetch.of('put').length, 4);
+            assert.deepEqual(
+                this.fetch.of('put').map(([, path]) => path),
+                ['workspaces/srv-default/tabs', 'workspaces/srv-1/tabs'],
+                'w3 and w4 have the tabs the server already has (none), so they are not sent'
+            );
             assert.false(this.cached().dirty);
         });
 
         test('an empty server takes the cached workspaces', async function (assert) {
-            this.cache.set(CACHE_KEY, { workspaces: [{ id: 'w1', name: 'Main', isDefault: true, tabs: [tabJSON('a', '/fleet-ops')], activeTabId: 'a' }] });
+            this.seed({ workspaces: [{ id: 'w1', name: 'Main', isDefault: true, tabs: [tabJSON('a', '/fleet-ops')], activeTabId: 'a' }] });
             const service = await this.boot();
             assert.strictEqual(service.activeWorkspace.id, 'srv-1');
             assert.strictEqual(this.fetch.of('post')[0][2].name, 'Main');
@@ -704,8 +755,20 @@ module('Unit | Service | workspace', function (hooks) {
         });
 
         test('broken storage does not break boot', async function (assert) {
+            const restore = breakStorage();
+            try {
+                const service = await this.boot();
+                assert.strictEqual(service.tabs.length, 1);
+                service.openTab('/iam');
+                service.flushCache();
+                assert.strictEqual(service.tabs.length, 2, 'a failed write is not thrown');
+            } finally {
+                restore();
+            }
+        });
+
+        test('broken legacy storage does not break boot either', async function (assert) {
             this.cache.throwOnGet = true;
-            this.cache.throwOnSet = true;
             const service = await this.boot();
             assert.strictEqual(service.tabs.length, 1);
         });
@@ -1327,7 +1390,7 @@ module('Unit | Service | workspace', function (hooks) {
         });
 
         test('a parked page survives a reload', async function (assert) {
-            this.cache.set(CACHE_KEY, {
+            this.seed({
                 activeWorkspaceId: 'w1',
                 workspaces: [
                     {
@@ -1402,7 +1465,7 @@ module('Unit | Service | workspace', function (hooks) {
         });
 
         test('after a reload, parked panels are rebuilt by restorers', async function (assert) {
-            this.cache.set(CACHE_KEY, {
+            this.seed({
                 dirty: false,
                 workspaces: [
                     {
@@ -2171,6 +2234,190 @@ module('Unit | Service | workspace', function (hooks) {
         test('the same key for the same query, whatever the order', function (assert) {
             assert.strictEqual(stableKey({ b: 1, a: [1, { d: 2, c: undefined }] }), stableKey({ a: [1, { d: 2 }], b: 1 }));
             assert.strictEqual(stableKey(undefined), 'null');
+        });
+    });
+
+    module('local cache', function (hooks) {
+        hooks.beforeEach(function () {
+            // window.localStorage is swapped for a recording wrapper around the real one.
+            const real = window.localStorage;
+            const descriptor = Object.getOwnPropertyDescriptor(window, 'localStorage');
+            const writes = (this.writes = []);
+            const recording = {
+                getItem: (key) => real.getItem(key),
+                setItem: (key, value) => {
+                    if (key.startsWith(CACHE_STORAGE_PREFIX)) {
+                        writes.push(key);
+                    }
+                    return real.setItem(key, value);
+                },
+                removeItem: (key) => real.removeItem(key),
+                clear: () => real.clear(),
+            };
+            Object.defineProperty(window, 'localStorage', { configurable: true, get: () => recording });
+            this.restoreSetItem = () => Object.defineProperty(window, 'localStorage', descriptor);
+        });
+
+        hooks.afterEach(function () {
+            this.restoreSetItem();
+        });
+
+        test('it is its own localStorage entry for the user and company, not the shared app cache', async function (assert) {
+            const service = await this.boot();
+            service.flushCache();
+
+            assert.ok(window.localStorage.getItem(STORAGE_KEY), 'fleetbase:workspaces:<user>:<company>');
+            assert.strictEqual(this.cache.get(CACHE_KEY), null, 'nothing in app-cache');
+        });
+
+        test('a burst of changes is one write, CACHE_WRITE_DELAY after the last', async function (assert) {
+            this.fetch.getError = new Error('offline');
+            const service = await this.boot();
+            this.writes.length = 0;
+
+            service.openTab('/iam', { background: true });
+            service.openTab('/storefront', { background: true });
+            service.moveTab(service.tabs[2].id, 0);
+            assert.deepEqual(this.writes, [], 'nothing written yet');
+
+            await settled();
+            assert.deepEqual(this.writes, [STORAGE_KEY], 'one write for the burst');
+            assert.strictEqual(JSON.parse(window.localStorage.getItem(STORAGE_KEY)).workspaces[0].tabs.length, 3);
+        });
+
+        test('flushCache with nothing pending writes nothing', async function (assert) {
+            const service = await this.boot();
+            await settled();
+            this.writes.length = 0;
+
+            service.flushCache();
+            assert.deepEqual(this.writes, []);
+        });
+
+        test('a pending write is flushed when the page is hidden or unloaded', async function (assert) {
+            this.fetch.getError = new Error('offline');
+            const service = await this.boot();
+
+            service.openTab('/iam', { background: true });
+            this.writes.length = 0;
+            window.dispatchEvent(new Event('pagehide'));
+            assert.deepEqual(this.writes, [STORAGE_KEY], 'pagehide writes at once');
+
+            service.openTab('/storefront', { background: true });
+            this.writes.length = 0;
+            Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+            try {
+                document.dispatchEvent(new Event('visibilitychange'));
+                assert.deepEqual(this.writes, [], 'becoming visible does not');
+
+                Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+                document.dispatchEvent(new Event('visibilitychange'));
+                assert.deepEqual(this.writes, [STORAGE_KEY], 'becoming hidden does');
+            } finally {
+                delete document.visibilityState;
+            }
+            assert.strictEqual(JSON.parse(window.localStorage.getItem(STORAGE_KEY)).workspaces[0].tabs.length, 3);
+        });
+
+        test('destroying the service writes a pending change and stops listening', async function (assert) {
+            this.fetch.getError = new Error('offline');
+            const service = await this.boot();
+            service.openTab('/iam', { background: true });
+            this.writes.length = 0;
+
+            run(() => service.destroy());
+            assert.deepEqual(this.writes, [STORAGE_KEY]);
+
+            this.writes.length = 0;
+            window.dispatchEvent(new Event('pagehide'));
+            assert.deepEqual(this.writes, [], 'no listener left');
+        });
+
+        test('a change of user or company with a write pending finishes the old entry first', async function (assert) {
+            this.fetch.getError = new Error('offline');
+            const service = await this.boot();
+            service.openTab('/iam', { background: true });
+            this.writes.length = 0;
+
+            this.cache.cachePrefix = 'user-1:company-2:';
+            service.openTab('/storefront', { background: true });
+            assert.deepEqual(this.writes, [STORAGE_KEY], 'the old entry is written at once');
+
+            await settled();
+            assert.deepEqual(this.writes, [STORAGE_KEY, 'fleetbase:workspaces:user-1:company-2']);
+            window.localStorage.removeItem('fleetbase:workspaces:user-1:company-2');
+        });
+
+        test('a copy left in the shared app cache is moved to the entry and removed there', async function (assert) {
+            this.cache.set(CACHE_KEY, { activeWorkspaceId: 'w1', workspaces: [{ id: 'w1', name: 'Legacy', isDefault: true, activeTabId: 'a', tabs: [tabJSON('a', '/fleet-ops')] }] });
+            this.fetch.getError = new Error('offline');
+
+            const service = await this.boot();
+
+            assert.strictEqual(service.activeWorkspace.name, 'Legacy', 'the old copy is used');
+            assert.strictEqual(this.cache.get(CACHE_KEY), null, 'and removed from app-cache');
+            assert.strictEqual(JSON.parse(window.localStorage.getItem(STORAGE_KEY)).workspaces[0].name, 'Legacy');
+        });
+
+        test('a migration that cannot write or remove still uses the old copy', async function (assert) {
+            this.cache.set(CACHE_KEY, { workspaces: [{ id: 'w1', name: 'Legacy', isDefault: true, activeTabId: 'a', tabs: [tabJSON('a', '/fleet-ops')] }] });
+            this.cache.throwOnSet = true;
+            this.fetch.getError = new Error('offline');
+            const restore = breakStorage({ reads: false });
+
+            try {
+                const service = await this.boot();
+                assert.strictEqual(service.activeWorkspace.name, 'Legacy');
+            } finally {
+                restore();
+            }
+        });
+    });
+
+    module('sync skips what the server has', function () {
+        test('a reload that only re-adopts the page the server has open sends nothing', async function (assert) {
+            const tab = tabJSON('a', '/fleet-ops', { route: 'console.fleet-ops.index', title: 'Fleet-Ops', module: 'Fleet-Ops', color: 'blue' });
+            this.fetch.getResponse = { workspaces: [serverWorkspace('w1', 'Main', [tab], { is_default: true, is_active: true, active_tab_id: 'a' })] };
+
+            const service = await this.boot();
+            await service.flush();
+
+            assert.strictEqual(service.activeTab.id, 'a');
+            assert.deepEqual(this.fetch.of('put'), [], 'no PUT tabs: the body matches the server');
+            assert.deepEqual(this.fetch.of('patch'), [], 'no PATCH activate: the server has it active');
+        });
+
+        test('an unchanged body is not sent again after a sync', async function (assert) {
+            const service = await this.boot();
+            await service.flush();
+            const puts = this.fetch.of('put').length;
+
+            service.updateTab(service.activeTab.id, {});
+            await service.flush();
+            assert.strictEqual(this.fetch.of('put').length, puts, 'nothing new to send');
+
+            service.updateTab(service.activeTab.id, { badge: '3' });
+            await service.flush();
+            assert.strictEqual(this.fetch.of('put').length, puts + 1, 'a real change is');
+        });
+
+        test('only the first sync after a restore trusts the server’s active workspace', async function (assert) {
+            this.fetch.getResponse = {
+                workspaces: [serverWorkspace('w1', 'Main', [tabJSON('a', '/fleet-ops')], { is_default: true, is_active: true }), serverWorkspace('w2', 'Ops', [tabJSON('b', '/iam')])],
+            };
+            const service = await this.boot();
+            await service.flush();
+            assert.deepEqual(this.fetch.of('patch'), [], 'already active on the server');
+
+            service.switchWorkspace('w2');
+            await service.flush();
+            service.switchWorkspace('w1');
+            await service.flush();
+            assert.deepEqual(
+                this.fetch.of('patch').map(([, path]) => path),
+                ['workspaces/w2/activate', 'workspaces/w1/activate'],
+                'switching back is sent: another device may have activated another one since'
+            );
         });
     });
 });

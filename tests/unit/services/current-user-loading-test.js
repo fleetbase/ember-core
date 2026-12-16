@@ -239,6 +239,66 @@ module('Unit | Service | current-user (loading)', function (hooks) {
 
             await assert.rejects(this.service.promiseUser(), (error) => error === boom);
         });
+
+        test('organizations are requested alongside the user, not after it', async function (assert) {
+            let resolveUser;
+            this.store.queryRecord = () => new Promise((resolve) => (resolveUser = resolve));
+            this.responses['auth/organizations'] = [{ id: 'company-1' }];
+
+            const done = this.service.promiseUser();
+
+            assert.true(
+                this.gets.some((g) => g.path === 'auth/organizations'),
+                'asked before users/me answers'
+            );
+            assert.notDeepEqual(this.service.organizations, [{ id: 'company-1' }], 'but not applied yet');
+
+            resolveUser(this.user);
+            await done;
+
+            assert.deepEqual(this.service.organizations, [{ id: 'company-1' }], 'applied once the user has loaded');
+            assert.strictEqual(this.gets.filter((g) => g.path === 'auth/organizations').length, 1, 'one request');
+        });
+
+        test('a rejected session reports one failure, not two', async function (assert) {
+            const boom = new Error('Unauthenticated');
+            this.store.queryRecord = () => Promise.reject(boom);
+            this.responses['auth/organizations'] = () => Promise.reject(new Error('Unauthenticated'));
+
+            await assert.rejects(this.service.promiseUser(), (error) => error === boom);
+            assert.deepEqual(this.notified, [], 'the organizations failure is not reported');
+        });
+
+        test('an organizations failure after the user loads is reported, not thrown', async function (assert) {
+            this.store.queryRecord = () => Promise.resolve(this.user);
+            const offline = new Error('offline');
+            this.responses['auth/organizations'] = () => Promise.reject(offline);
+
+            assert.strictEqual(await this.service.promiseUser(), this.user);
+            assert.deepEqual(this.notified, [{ level: 'error', error: offline }]);
+        });
+
+        test('the whois lookup is not waited for', async function (assert) {
+            this.store.queryRecord = () => Promise.resolve(this.user);
+            let resolveWhois;
+            window.fetch = () => new Promise((resolve) => (resolveWhois = resolve));
+
+            assert.strictEqual(await this.service.promiseUser(), this.user, 'resolves while whois is still pending');
+
+            resolveWhois({ ok: true, json: () => Promise.resolve({ city: 'Singapore', timezone: 'Asia/Singapore' }) });
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            assert.strictEqual(this.service.whoisData?.city, 'Singapore', 'whoisData updates when it arrives');
+        });
+
+        test('a failed whois lookup does not fail the boot', async function (assert) {
+            this.store.queryRecord = () => Promise.resolve(this.user);
+            this.service.loadWhois = () => Promise.reject(new Error('blocked'));
+
+            assert.strictEqual(await this.service.promiseUser(), this.user);
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            assert.ok(true, 'no unhandled rejection');
+        });
     });
 
     module('setUser', function () {
