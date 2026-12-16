@@ -246,6 +246,57 @@ module('Unit | Service | fetch (base request)', function (hooks) {
 
             assert.deepEqual(seen, [{ message: 'Not allowed' }]);
         });
+
+        test('every rejection carries the HTTP status, not enumerable', async function (assert) {
+            const shapes = [{ errors: ['Name is required'] }, { error: 'Something broke' }, { error: { code: 'E_BROKE' } }, { message: 'Not allowed' }, { unexpected: true }];
+
+            for (const json of shapes) {
+                this.response.json = json;
+                try {
+                    await this.service.request('orders');
+                    assert.true(false, 'it should have rejected');
+                } catch (error) {
+                    assert.strictEqual(error.status, 422, JSON.stringify(json));
+                    assert.false(Object.keys(error).includes('status'), 'a raw payload serializes as before');
+                }
+            }
+        });
+
+        test('a raw error carries the status too, so a 401 can be told from a 5xx', async function (assert) {
+            this.response.status = 503;
+            this.response.json = { errors: ['Down'] };
+
+            try {
+                await this.service.request('orders', 'GET', {}, { rawError: true });
+                assert.true(false, 'it should have rejected');
+            } catch (error) {
+                assert.strictEqual(error.status, 503);
+                assert.deepEqual(error, { errors: ['Down'] });
+            }
+        });
+
+        test('a payload that has a status keeps its own', async function (assert) {
+            this.response.json = { error: { code: 'E_BROKE', status: 'custom' } };
+
+            try {
+                await this.service.request('orders');
+                assert.true(false, 'it should have rejected');
+            } catch (error) {
+                assert.strictEqual(error.status, 'custom');
+            }
+        });
+
+        test('a frozen payload is rejected without a status', async function (assert) {
+            this.response.json = Object.freeze({ unexpected: true });
+
+            try {
+                await this.service.request('orders');
+                assert.true(false, 'it should have rejected');
+            } catch (error) {
+                assert.strictEqual(error.status, undefined);
+                assert.deepEqual(error, { unexpected: true });
+            }
+        });
     });
 
     module('a network failure', function () {

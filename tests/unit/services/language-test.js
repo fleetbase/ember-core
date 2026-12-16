@@ -14,6 +14,7 @@ module('Unit | Service | language', function (hooks) {
     hooks.beforeEach(function () {
         this.localeChangedCallbacks = [];
         this.posted = [];
+        this.gets = [];
         this.countriesResponse = Promise.resolve(COUNTRIES);
 
         const testContext = this;
@@ -36,7 +37,8 @@ module('Unit | Service | language', function (hooks) {
         this.owner.register(
             'service:fetch',
             class extends Service {
-                get() {
+                get(...args) {
+                    testContext.gets.push(args);
                     return testContext.countriesResponse;
                 }
                 post(uri, payload) {
@@ -53,6 +55,19 @@ module('Unit | Service | language', function (hooks) {
 
         assert.deepEqual(service.locales, ['en-us', 'fr-fr']);
         assert.strictEqual(service.currentLocale, 'en-us');
+    });
+
+    test('countries are one shared, cached lookup without the flag column', async function (assert) {
+        this.owner.lookup('service:language');
+        await settled();
+
+        const [path, query, options] = this.gets[0];
+        assert.strictEqual(path, 'lookup/countries');
+        assert.deepEqual(query.columns, ['name', 'cca2', 'emoji', 'languages'], 'no flag: its SVG markup made the response ~5 MB');
+        assert.true(options.fromCache);
+        assert.true(options.sharedCache, 'the same for everyone, so stored once');
+        assert.strictEqual(options.expirationInterval, 1);
+        assert.strictEqual(options.expirationIntervalUnit, 'week');
     });
 
     test('it builds an available locale map from the country lookup', async function (assert) {

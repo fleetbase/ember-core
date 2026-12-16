@@ -232,6 +232,11 @@ module('Unit | Adapter | application', function (hooks) {
             assert.deepEqual(result.errors, ['Name is required']);
         });
 
+        test('an error response carries the HTTP status', function (assert) {
+            assert.strictEqual(this.buildAdapter().handleResponse(401, {}, { errors: ['Unauthenticated'] }, {}).status, 401);
+            assert.strictEqual(this.buildAdapter().handleResponse(503, {}, {}, {}).status, 503, 'so a rejected session can be told from an unreachable server');
+        });
+
         test('an error response with no errors array uses the default message', function (assert) {
             const result = this.buildAdapter().handleResponse(500, {}, {}, {});
 
