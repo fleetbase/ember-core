@@ -171,7 +171,10 @@ export default class ApplicationAdapter extends RESTAdapter {
         if (this.isErrorResponse(status, decompressedPayload)) {
             const errors = this.getResponseErrors(decompressedPayload);
             const errorMessage = this.getErrorMessage(errors);
-            return new AdapterError(errors, errorMessage);
+            const error = new AdapterError(errors, errorMessage);
+            // The HTTP status, so a caller can tell a rejected session (401) from an unreachable server (5xx).
+            error.status = status;
+            return error;
         }
 
         return super.handleResponse(status, headers, decompressedPayload, requestData);
