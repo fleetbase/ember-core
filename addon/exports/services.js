@@ -37,6 +37,7 @@ export const services = [
     'intl',
     'abilities',
     'language',
+    'sandbox',
 ];
 
 export default services;
