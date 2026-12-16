@@ -49,9 +49,10 @@ export default class LanguageService extends Service {
 
     @task *loadAvailableCountries() {
         try {
+            // No `flag`: nothing reads it, and its SVG markup made the response ~5 MB.
             this.countries = yield this.fetch.get(
                 'lookup/countries',
-                { columns: ['name', 'cca2', 'flag', 'emoji', 'languages'] },
+                { columns: ['name', 'cca2', 'emoji', 'languages'] },
                 { fromCache: true, expirationInterval: 1, expirationIntervalUnit: 'week' }
             );
             this.availableLocales = this._createAvailableLocaleMap();
