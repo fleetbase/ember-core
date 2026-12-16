@@ -1,6 +1,7 @@
 import Service, { inject as service } from '@ember/service';
 import { tracked } from '@glimmer/tracking';
 import { isArray } from '@ember/array';
+import { singularize } from 'ember-inflector';
 
 /**
  * Tones a context-bar chip may take. Anything else falls back to `info`.
@@ -18,6 +19,15 @@ export const ROOT_ROUTES = ['application', 'console'];
 
 const SUBSTATE = /(^|[._-])(loading|error)$/;
 
+/** A route that shows one record (a details sheet or window, an edit form): its crumb names the record. */
+const RECORD_ROUTE = /\.(details|edit)$/;
+
+/** A route that creates a record: its crumb reads "New <the list's item>". */
+const NEW_ROUTE = /\.new$/;
+
+/** Words a route segment spells in lower case that read as acronyms: 'api-consumers' → 'API Consumers'. */
+const ACRONYMS = { api: 'API', oauth: 'OAuth', sms: 'SMS', id: 'ID', url: 'URL', iam: 'IAM' };
+
 /**
  * Turn the last segment of a route name into a label: 'order-configs' → 'Order Configs'.
  */
@@ -26,8 +36,42 @@ export function humanizeRouteSegment(routeName) {
     return segment
         .split(/[-_]/)
         .filter(Boolean)
-        .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+        .map((word) => ACRONYMS[word.toLowerCase()] ?? word.charAt(0).toUpperCase() + word.slice(1))
         .join(' ');
+}
+
+/**
+ * The name of the record a route shows, from its resolved model: its name,
+ * display name or title, else its public id. Null for anything else (a list,
+ * a model not loaded yet).
+ *
+ * @param {*} model
+ * @returns {String|null}
+ */
+export function recordLabel(model) {
+    if (!model || typeof model !== 'object' || isArray(model)) {
+        return null;
+    }
+
+    for (const key of ['name', 'display_name', 'title', 'public_id', 'internal_id']) {
+        const value = typeof model.get === 'function' ? model.get(key) : model[key];
+        if ((typeof value === 'string' && value.trim()) || typeof value === 'number') {
+            return String(value).trim();
+        }
+    }
+
+    return null;
+}
+
+/** "New" plus the singular of a list's label: 'Vehicles' → 'New Vehicle', 'Fuel Reports' → 'New Fuel Report'. */
+function newLabel(listLabel) {
+    if (!listLabel || typeof listLabel !== 'string') {
+        return 'New';
+    }
+
+    const words = listLabel.trim().split(' ');
+    const last = words.pop();
+    return ['New', ...words, singularize(last)].join(' ');
 }
 
 function normalizeCrumb(crumb) {
@@ -77,7 +121,12 @@ function normalizeList(list, normalize) {
  * Anything set before it is cleared when the transition completes, so a page's
  * context never leaks into the next one. Query-param-only transitions keep them.
  *
- * Crumb: `{ label, route?, models?, query?, menu?, split? }`
+ * Crumb: `{ label, route?, models?, query?, menu?, split?, tabTitle? }`
+ *
+ * A default crumb for a details or edit route names the record its model is
+ * (DEV-123, not "Details"), a create route reads "New <item>" (New Vehicle),
+ * and the crumbs of a record's inner pages (a sheet's tabs) title their
+ * workspace tab with the record, so a window reads like the breadcrumb.
  * Chip:  `{ label, tone: 'info'|'warn'|'ok'|'menu' }`
  *
  * @class ContextBarService
@@ -156,6 +205,7 @@ export default class ContextBarService extends Service {
         const titles = this.#menuTitlesByRoute();
         const crumbs = [];
         const models = [];
+        let record = null;
 
         for (const info of chain) {
             models.push(...Object.values(info.params ?? {}));
@@ -165,12 +215,22 @@ export default class ContextBarService extends Service {
                 continue;
             }
 
-            const crumb = { label: this.#virtualTitle(info) ?? titles.get(name) ?? titles.get(`${name}.index`) ?? humanizeRouteSegment(name), route: name };
+            const titled = this.#virtualTitle(info) ?? titles.get(name) ?? titles.get(`${name}.index`);
+            const crumb = { label: titled ?? this.#routeLabel(info, crumbs), route: name };
             if (models.length) {
                 crumb.models = [...models];
             }
 
+            // A page beneath a record (a details sheet's tab: Vehicle, Sensors, Events) keeps
+            // its own crumb, but its tab and window are named by the record, not the tab.
+            if (record && name.startsWith(`${record.route}.`)) {
+                crumb.tabTitle = record.tabTitle ?? record.label;
+            }
+
             crumbs.push(crumb);
+            if (!titled && RECORD_ROUTE.test(name) && recordLabel(info.attributes)) {
+                record = crumb;
+            }
 
             const scope = this.#scopeCrumb(name);
             if (scope) {
@@ -269,6 +329,27 @@ export default class ContextBarService extends Service {
         if (!this.#chipsSetInTransition) {
             this._chips = [];
         }
+    }
+
+    /**
+     * The label of a route no menu item names: the record a details or edit
+     * route shows (its model's name), "New Vehicle" for a create route beneath
+     * the Vehicles list, else the humanised route segment.
+     */
+    #routeLabel(info, crumbs) {
+        const name = info.name;
+        if (RECORD_ROUTE.test(name)) {
+            const label = recordLabel(info.attributes);
+            if (label) {
+                return label;
+            }
+        }
+
+        if (NEW_ROUTE.test(name)) {
+            return newLabel(crumbs[crumbs.length - 1]?.label);
+        }
+
+        return humanizeRouteSegment(name);
     }
 
     #scopeCrumb(routeName) {
