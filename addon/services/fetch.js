@@ -419,7 +419,7 @@ export default class FetchService extends Service {
      * @return {Promise}
      */
     cachedGet(path, query = {}, options = {}) {
-        const cacheKey = this.requestCacheKey(path, query);
+        const cacheKey = this.requestCacheKey(path, query, { shared: options.sharedCache === true });
         const version = new Date().toISOString();
 
         const request = () => {
@@ -456,15 +456,17 @@ export default class FetchService extends Service {
 
     /**
      * The cache key `cachedGet` stores a response under: the signed-in user and their
-     * organization, the path, and the query with its keys sorted.
+     * organization, the path, and the query with its keys sorted. A `shared` response (the
+     * `sharedCache` option: the same for everyone, as lookups are) is stored once, unscoped.
      *
      * @param {String} path
      * @param {Object} query
+     * @param {Object} options
      * @return {String}
      */
-    requestCacheKey(path, query = {}) {
-        const userId = this.session?.data?.authenticated?.user ?? 'anon';
-        const companyId = this.currentUser?.companyId ?? 'no-org';
+    requestCacheKey(path, query = {}, { shared = false } = {}) {
+        const userId = shared ? 'shared' : (this.session?.data?.authenticated?.user ?? 'anon');
+        const companyId = shared ? 'all' : (this.currentUser?.companyId ?? 'no-org');
         const params = !isEmptyObject(query)
             ? new URLSearchParams(
                   Object.keys(query)

@@ -53,7 +53,7 @@ export default class LanguageService extends Service {
             this.countries = yield this.fetch.get(
                 'lookup/countries',
                 { columns: ['name', 'cca2', 'emoji', 'languages'] },
-                { fromCache: true, expirationInterval: 1, expirationIntervalUnit: 'week' }
+                { fromCache: true, sharedCache: true, expirationInterval: 1, expirationIntervalUnit: 'week' }
             );
             this.availableLocales = this._createAvailableLocaleMap();
         } catch (error) {
