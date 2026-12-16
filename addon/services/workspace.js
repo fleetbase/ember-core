@@ -5,6 +5,7 @@ import { isArray } from '@ember/array';
 import { getOwner } from '@ember/application';
 import { guidFor } from '@ember/object/internals';
 import { debounce, cancel, schedule } from '@ember/runloop';
+import { debug } from '@ember/debug';
 import { humanizeRouteSegment } from './context-bar';
 
 /**
@@ -15,11 +16,29 @@ import { humanizeRouteSegment } from './context-bar';
 export const MAX_TABS = 12;
 
 /**
- * `app-cache` key (user and company scoped) for the local copy of every workspace.
+ * `app-cache` key (user and company scoped) the local copy of every workspace was kept
+ * under before it moved to its own localStorage entry; read once to migrate, then removed.
  *
  * @type {String}
  */
 export const CACHE_KEY = 'workspaces';
+
+/**
+ * Prefix of the localStorage entry holding the local copy of every workspace; the user
+ * and company follow. Its own entry, so a tab change re-writes a few KB, not the whole
+ * shared local-cache object.
+ *
+ * @type {String}
+ */
+export const CACHE_STORAGE_PREFIX = 'fleetbase:workspaces:';
+
+/**
+ * Milliseconds between the last change and the local cache write. Pending writes are
+ * flushed at once when the page is hidden or unloaded.
+ *
+ * @type {Number}
+ */
+export const CACHE_WRITE_DELAY = 250;
 
 /**
  * Milliseconds between the last change and the server sync.
@@ -117,6 +136,15 @@ function normalizeStatus(status) {
 export function serializeTabForServer(tab) {
     const { openedAt, status, title, ...rest } = tab.toJSON(); // eslint-disable-line no-unused-vars
     return { ...rest, title: typeof title === 'string' ? title.slice(0, 255) : title, status: status ? { tone: status } : null };
+}
+
+/**
+ * The body of `PUT workspaces/<id>/tabs` for a workspace: its tabs that have a url (the
+ * server requires one) and its active tab, when that is among them.
+ */
+function tabsBody(ws) {
+    const tabs = ws.tabs.filter((tab) => tab.url).map(serializeTabForServer);
+    return { tabs, active_tab_id: tabs.some((tab) => tab.id === ws.activeTabId) ? ws.activeTabId : null };
 }
 
 /**
@@ -472,6 +500,20 @@ export default class WorkspaceService extends Service.extend(Evented) {
     /** Query results by tab, model and query, reused while switching back to a tab (`#installQueryCache`). */
     #queries = new Map();
     #queryCacheInstalled = false;
+    #cacheTimer = null;
+    #cacheKey = null;
+    /**
+     * The tabs body the server last confirmed, by workspace id (JSON), and the workspace it
+     * had active at restore: a sync that would send the same is skipped.
+     */
+    #serverTabs = new Map();
+    #serverActiveId = null;
+    #onPageHide = () => this.flushCache();
+    #onVisibilityChange = () => {
+        if (document.visibilityState === 'hidden') {
+            this.flushCache();
+        }
+    };
 
     constructor() {
         super(...arguments);
@@ -481,11 +523,22 @@ export default class WorkspaceService extends Service.extend(Evented) {
             this.router.on('routeDidChange', this, this.#onRouteDidChange);
             this.#listening = true;
         }
+
+        if (typeof window !== 'undefined') {
+            window.addEventListener('pagehide', this.#onPageHide);
+            document.addEventListener('visibilitychange', this.#onVisibilityChange);
+        }
     }
 
     willDestroy() {
+        this.flushCache();
         super.willDestroy(...arguments);
         cancel(this.#syncTimer);
+
+        if (typeof window !== 'undefined') {
+            window.removeEventListener('pagehide', this.#onPageHide);
+            document.removeEventListener('visibilitychange', this.#onVisibilityChange);
+        }
 
         if (this.#listening) {
             this.router.off('routeWillChange', this, this.#onRouteWillChange);
@@ -2040,22 +2093,72 @@ export default class WorkspaceService extends Service.extend(Evented) {
         return this.#ops.length > 0 || this.#dirtyTabs.size > 0 || this.#activatePending;
     }
 
+    /**
+     * Writes a pending local cache change now instead of after `CACHE_WRITE_DELAY`.
+     *
+     * @method flushCache
+     */
+    flushCache() {
+        if (!this.#cacheKey) {
+            return;
+        }
+
+        cancel(this.#cacheTimer);
+        this.#cacheTimer = null;
+        this.#persistCache();
+    }
+
+    /**
+     * The localStorage entry for the signed-in user and company.
+     */
+    #storageKey() {
+        return `${CACHE_STORAGE_PREFIX}${this.appCache.cachePrefix.replace(/:$/, '')}`;
+    }
+
+    /**
+     * Schedules a write of the local copy. Changes come in bursts (a tab switch alone
+     * touches focus, scroll, panels and the URL), so they coalesce into one write.
+     */
     #writeCache() {
+        const key = this.#storageKey();
+        if (this.#cacheKey && this.#cacheKey !== key) {
+            // Signed-in user or company changed with a write pending: finish it first.
+            this.flushCache();
+        }
+
+        this.#cacheKey = key;
+        this.#cacheTimer = debounce(this, this.#persistCache, CACHE_WRITE_DELAY);
+    }
+
+    #persistCache() {
+        const key = this.#cacheKey;
+        this.#cacheKey = null;
+        this.#cacheTimer = null;
+        if (!key) {
+            return;
+        }
+
         try {
-            this.appCache.set(CACHE_KEY, {
-                activeWorkspaceId: this.activeWorkspaceId,
-                dirty: this.#hasPending(),
-                workspaces: this._workspaces.map((ws) => ws.toJSON()),
-            });
-        } catch (_) {
+            window.localStorage.setItem(
+                key,
+                JSON.stringify({
+                    activeWorkspaceId: this.activeWorkspaceId,
+                    dirty: this.#hasPending(),
+                    workspaces: this._workspaces.map((ws) => ws.toJSON()),
+                })
+            );
+        } catch (error) {
             // Storage full or unavailable: the server copy still syncs.
+            debug(`[workspace] Could not write the local workspace cache: ${error.message}`);
         }
     }
 
     #readCache() {
         let cached;
         try {
-            cached = this.appCache.get(CACHE_KEY);
+            const key = this.#storageKey();
+            const stored = window.localStorage.getItem(key);
+            cached = stored ? JSON.parse(stored) : this.#migrateCache(key);
         } catch (_) {
             cached = null;
         }
@@ -2065,6 +2168,31 @@ export default class WorkspaceService extends Service.extend(Evented) {
         }
 
         return { activeWorkspaceId: cached.activeWorkspaceId ?? null, dirty: cached.dirty === true, workspaces: cached.workspaces.map(readWorkspace).filter(Boolean) };
+    }
+
+    /**
+     * Moves a copy kept in the shared app-cache (before the workspace cache had its own
+     * entry) into the workspace entry, and removes it there.
+     */
+    #migrateCache(key) {
+        const legacy = this.appCache.get(CACHE_KEY);
+        if (!legacy) {
+            return null;
+        }
+
+        try {
+            window.localStorage.setItem(key, JSON.stringify(legacy));
+        } catch (error) {
+            debug(`[workspace] Could not migrate the local workspace cache: ${error.message}`);
+        }
+
+        try {
+            this.appCache.set(CACHE_KEY, undefined);
+        } catch (_) {
+            // Nothing to do: the stale copy is ignored from now on.
+        }
+
+        return legacy;
     }
 
     #apply(list, activeWorkspaceId) {
@@ -2105,13 +2233,15 @@ export default class WorkspaceService extends Service.extend(Evented) {
 
         this.serverAvailable = true;
 
+        const serverActive = serverList.find((ws) => ws.isActive);
+        this.#rememberServerState(serverList, serverActive?.id ?? null);
+
         const localWins = cached?.dirty === true || (serverList.length === 0 && this._workspaces.length > 0);
         if (localWins) {
             await this.#pushAll(serverList);
             return;
         }
 
-        const serverActive = serverList.find((ws) => ws.isActive);
         this.#resetPending();
         this.#apply(serverList, serverActive?.id ?? this.activeWorkspaceId);
         this.#needsAdopt = true;
@@ -2159,6 +2289,15 @@ export default class WorkspaceService extends Service.extend(Evented) {
         await this.flush();
     }
 
+    /**
+     * Notes what the server holds, as the bodies a sync would send for it, so restoring
+     * it (and adopting the page it already shows) syncs nothing back.
+     */
+    #rememberServerState(serverList, activeId) {
+        this.#serverTabs = new Map(serverList.map((raw) => [raw.id, JSON.stringify(tabsBody(new Workspace(raw, this)))]));
+        this.#serverActiveId = activeId;
+    }
+
     #remap(ws, id) {
         if (this.activeWorkspaceId === ws.id) {
             this.activeWorkspaceId = id;
@@ -2180,10 +2319,16 @@ export default class WorkspaceService extends Service.extend(Evented) {
                     continue;
                 }
 
-                // The server requires a url on every tab.
-                const tabs = ws.tabs.filter((tab) => tab.url).map(serializeTabForServer);
+                const body = tabsBody(ws);
+                const json = JSON.stringify(body);
+                if (this.#serverTabs.get(ws.id) === json) {
+                    // The server already has exactly this (a reload that only re-adopted the page).
+                    continue;
+                }
+
                 try {
-                    await this.fetch.put(`workspaces/${ws.id}/tabs`, { tabs, active_tab_id: tabs.some((tab) => tab.id === ws.activeTabId) ? ws.activeTabId : null }, { rawError: true });
+                    await this.fetch.put(`workspaces/${ws.id}/tabs`, body, { rawError: true });
+                    this.#serverTabs.set(ws.id, json);
                 } catch (error) {
                     this.#dirtyTabs.add(ws);
                     throw error;
@@ -2193,11 +2338,16 @@ export default class WorkspaceService extends Service.extend(Evented) {
             const active = this.activeWorkspace;
             if (this.#activatePending && active && !isLocalId(active.id)) {
                 this.#activatePending = false;
-                await this.fetch.patch(`workspaces/${active.id}/activate`, {}, { rawError: true });
+                if (active.id !== this.#serverActiveId) {
+                    await this.fetch.patch(`workspaces/${active.id}/activate`, {}, { rawError: true });
+                }
             }
         } catch (error) {
             this.trigger('sync.failed', error);
         } finally {
+            // Only the first sync after a restore can know which workspace the server has
+            // active: another device may activate another one later.
+            this.#serverActiveId = null;
             this.#writeCache();
         }
     }
