@@ -632,6 +632,18 @@ module('Unit | Service | workspace', function (hooks) {
                 assert.deepEqual(service.activeTab.window, { zone: 'left-half', minimized: false });
             });
 
+            test('a registered page on a virtual route is not a record: it fills the area', async function (assert) {
+                const VIRTUAL = 'console.admin.virtual';
+                this.router.currentRouteName = VIRTUAL;
+                this.router.currentURL = '/admin/platform?view=messaging';
+                this.router.currentRoute = routeInfo(VIRTUAL, { slug: 'platform' });
+                this.fetch.getResponse = [serverWorkspace('w1', 'Main', [tabJSON('a', '/iam', { route: 'console.iam.index' })], { is_default: true, is_active: true })];
+                const service = await this.boot();
+
+                assert.strictEqual(service.tabs.length, 2);
+                assert.deepEqual(service.activeTab.window, { zone: null, minimized: false }, 'no window of its own beside a list');
+            });
+
             test('else a new window where its list was last snapped, in any workspace', async function (assert) {
                 this.fetch.getResponse = [
                     serverWorkspace('w1', 'Main', [tabJSON('a', '/iam', { route: 'console.iam.index' })], { is_default: true, is_active: true }),

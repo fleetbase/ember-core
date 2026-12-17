@@ -1,4 +1,5 @@
 import { module, test } from 'qunit';
+import MenuPanel from '@fleetbase/ember-core/contracts/menu-panel';
 import { setupTest } from 'dummy/tests/helpers';
 import Service from '@ember/service';
 import MenuItem from '@fleetbase/ember-core/contracts/menu-item';
@@ -320,6 +321,86 @@ module('Unit | Service | universe/menu-service', function (hooks) {
             assert.deepEqual(
                 this.service.getAdminMenuPanels().map((p) => p.title),
                 ['First', 'Second']
+            );
+        });
+
+        test('registering a slug again joins that panel instead of replacing it', function (assert) {
+            this.service.registerAdminMenuPanel('Platform', [{ title: 'Branding', slug: 'branding' }], { slug: 'platform', icon: 'sliders', priority: 40 });
+            this.service.registerAdminMenuPanel('Fleet-Ops', [{ title: 'Navigator app', slug: 'navigator-app' }], { slug: 'platform', icon: 'truck', priority: 3 });
+
+            const panels = this.service.getAdminMenuPanels();
+            assert.strictEqual(panels.length, 1, 'one panel');
+            assert.strictEqual(panels[0].title, 'Platform', 'the first registration keeps its title');
+            assert.strictEqual(panels[0].icon, 'sliders', 'and its icon');
+            assert.strictEqual(panels[0].priority, 40, 'and its order');
+            assert.deepEqual(
+                panels[0].items.map((i) => i.view),
+                ['branding', 'navigator-app'],
+                'the joining items follow the ones it had'
+            );
+            assert.strictEqual(this.service.lookupMenuItem('console:admin', 'platform', 'navigator-app').title, 'Navigator app', 'a joined item is addressed by the panel');
+        });
+
+        test('a joined item with the same slug replaces the earlier one', function (assert) {
+            this.service.registerAdminMenuPanel('Billing', [
+                { title: 'Plans', slug: 'plans' },
+                { title: 'Customers', slug: 'customers' },
+            ]);
+            this.service.registerAdminMenuPanel('Billing', [{ title: 'Price plans', slug: 'plans' }]);
+
+            const [panel] = this.service.getAdminMenuPanels();
+            assert.deepEqual(
+                panel.items.map((i) => i.title),
+                ['Customers', 'Price plans']
+            );
+            assert.strictEqual(this.service.getMenuItemsFromPanel('billing').length, 2, 'the replaced item is not registered twice');
+        });
+
+        test('a panel first joined without an order takes the first order given', function (assert) {
+            this.service.registerAdminMenuPanel('Platform', [{ title: 'Navigator app', slug: 'navigator-app' }], { slug: 'platform' });
+            this.service.registerAdminMenuPanel('Platform', [{ title: 'Branding', slug: 'branding' }], {
+                slug: 'platform',
+                priority: 40,
+                icon: 'sliders',
+                description: 'Wire up the platform',
+            });
+
+            const [panel] = this.service.getAdminMenuPanels();
+            assert.strictEqual(panel.priority, 40);
+            assert.strictEqual(panel.icon, 'sliders', 'a gap the first registration left is filled');
+            assert.strictEqual(panel.description, 'Wire up the platform');
+        });
+
+        test('a panel can be a rail group of its own', function (assert) {
+            this.service.registerAdminMenuPanel('Billing', [], { group: true, priority: 50 });
+            this.service.registerAdminMenuPanel('AI', [], { priority: 30 });
+
+            const [ai, billing] = this.service.getAdminMenuPanels();
+            assert.true(billing.group);
+            assert.strictEqual(ai.group, undefined, 'an extension panel is listed under Extensions by default');
+        });
+
+        test('two panels may each have an item with the same slug', function (assert) {
+            this.service.registerAdminMenuPanel('AI', [{ title: 'Settings', slug: 'settings' }]);
+            this.service.registerAdminMenuPanel('Billing', [{ title: 'Settings', slug: 'settings' }]);
+
+            assert.ok(this.service.lookupMenuItem('console:admin', 'ai', 'settings'));
+            assert.ok(this.service.lookupMenuItem('console:admin', 'billing', 'settings'));
+        });
+
+        test('a MenuPanel instance or a definition object states its order', function (assert) {
+            this.service.registerAdminMenuPanel(new MenuPanel('Ops').withPriority(4), []);
+            this.service.registerAdminMenuPanel(new MenuPanel('Ops'), []);
+            this.service.registerAdminMenuPanel({ title: 'Docs', priority: 2 });
+            this.service.registerAdminMenuPanel({ title: 'Docs', priority: 7 });
+
+            const panels = this.service.getAdminMenuPanels();
+            assert.deepEqual(
+                panels.map((p) => [p.title, p.priority]),
+                [
+                    ['Docs', 2],
+                    ['Ops', 4],
+                ]
             );
         });
 

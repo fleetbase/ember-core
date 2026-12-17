@@ -441,6 +441,17 @@ export function readWorkspaceList(response) {
  * @class WorkspaceService
  * @extends Service
  */
+
+/**
+ * Whether a location shows a record (its route takes a model): a record opened
+ * in a tab of its own gets a window beside its list. A `virtual` route's model
+ * is the slug of a registered page (`/admin/platform?view=messaging`), not a
+ * record, so it fills the area like any page.
+ */
+function isRecordLocation(location) {
+    return location.models.length > 0 && !String(location.route ?? '').endsWith('.virtual');
+}
+
 export default class WorkspaceService extends Service.extend(Evented) {
     @service router;
     @service fetch;
@@ -1593,13 +1604,14 @@ export default class WorkspaceService extends Service.extend(Evented) {
 
         if (!tab) {
             // Read before the window is added, which would otherwise be its own list.
-            const zone = location.models.length ? this.#lastZoneOf(location) : null;
+            const isRecord = isRecordLocation(location);
+            const zone = isRecord ? this.#lastZoneOf(location) : null;
             tab = this.#addTab(ws, location);
             if (!tab) {
                 return null;
             }
 
-            if (location.models.length) {
+            if (isRecord) {
                 tab.window = normalizeWindow({ zone: zone === undefined ? 'left-half' : zone });
             }
         }
