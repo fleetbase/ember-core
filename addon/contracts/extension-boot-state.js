@@ -64,4 +64,10 @@ export default class ExtensionBootState {
      * @type {Map}
      */
     engineLoadedHooks = new Map();
+
+    /**
+     * Extensions that start-up went on without: `{ name, label, reason }`, reason `failed` or `skipped`
+     * @type {Array<Object>}
+     */
+    unavailableExtensions = [];
 }
