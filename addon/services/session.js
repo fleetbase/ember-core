@@ -4,6 +4,7 @@ import { inject as service } from '@ember/service';
 import { later } from '@ember/runloop';
 import { debug } from '@ember/debug';
 import getWithDefault from '../utils/get-with-default';
+import bootReport, { waitToRetry } from '../utils/boot-report';
 
 /**
  * Milliseconds between attempts to load the signed-in user while the server cannot be
@@ -246,11 +247,12 @@ export default class SessionService extends SimpleAuthSessionService {
 
                 debug(`[session] Server unreachable while loading the user (${error.message}); retrying.`);
                 this.#showReconnecting();
-                await new Promise((resolve) => later(resolve, USER_RETRY_DELAYS[Math.min(attempt, USER_RETRY_DELAYS.length - 1)]));
+                await waitToRetry(USER_RETRY_DELAYS[Math.min(attempt, USER_RETRY_DELAYS.length - 1)]);
             }
         }
 
         this.#hideReconnecting();
+        bootReport('workspace');
 
         if (!user) {
             return fail(new Error('Session authentication failed...'));

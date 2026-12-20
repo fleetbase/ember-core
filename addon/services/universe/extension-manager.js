@@ -6,6 +6,7 @@ import { assert, debug, warn } from '@ember/debug';
 import { next } from '@ember/runloop';
 import loadInstalledExtensions from '@fleetbase/ember-core/utils/load-installed-extensions';
 import mapEngines from '@fleetbase/ember-core/utils/map-engines';
+import bootReport, { BOOT_SKIP, extensionLabel } from '@fleetbase/ember-core/utils/boot-report';
 import { getRuntimeEngines, getRuntimeExtensionLoader } from '@fleetbase/ember-core/utils/runtime-engines';
 import config from 'ember-get-config';
 import { getExtensionLoader } from '@fleetbase/console/extensions';
@@ -786,10 +787,11 @@ export default class ExtensionManagerService extends Service.extend(Evented) {
         }
 
         // Phase 2: Load and execute extension.js from each enabled extension
-        for (const extension of extensions) {
+        for (const [index, extension] of extensions.entries()) {
             // Extension is an object with name, version, etc. from package.json
             const extensionName = extension.name || extension;
             const extStartTime = performance.now();
+            bootReport('module', { name: extensionLabel(extensionName), done: index, total: extensions.length });
 
             // Lookup the loader function from the build-time generated map, then the runtime engines
             const loader = getExtensionLoader(extensionName) ?? getRuntimeExtensionLoader(extensionName);
@@ -801,46 +803,21 @@ export default class ExtensionManagerService extends Service.extend(Evented) {
                 continue;
             }
 
-            try {
-                // Use dynamic import() via the loader function
-                const module = await loader();
+            const label = extensionLabel(extensionName);
+            const setup = this.#setupExtension(extensionName, loader, appInstance, universe, extStartTime).then(() => null);
+            const error = await this.#unlessSkipped(setup).catch((error) => error ?? new Error('Unknown error'));
 
-                const setup = module.default ?? module;
-                let executed = false;
-
-                // Handle function export
-                if (typeof setup === 'function') {
-                    await setup(appInstance, universe);
-                    executed = true;
-                }
-                // Handle object export
-                else if (typeof setup === 'object' && setup !== null) {
-                    // Run setupExtension hook (before engine loads)
-                    if (typeof setup.setupExtension === 'function') {
-                        await setup.setupExtension(appInstance, universe);
-                        executed = true;
-                    }
-
-                    // Store onEngineLoaded hook (runs after engine loads)
-                    if (typeof setup.onEngineLoaded === 'function') {
-                        this.#storeEngineLoadedHook(extensionName, setup.onEngineLoaded);
-                        executed = true;
-                    }
-                }
-
-                const extEndTime = performance.now();
-                const totalTime = (extEndTime - extStartTime).toFixed(2);
-                debug(`[ExtensionManager] ${extensionName} setup completed in ${totalTime}ms`);
-
-                if (!executed) {
-                    warn(`[ExtensionManager] ${extensionName}/extension did not export a function or valid object with setupExtension/onEngineLoaded.`, false, {
-                        id: 'ember-core.extension-manager.invalid-export',
-                    });
-                }
-            } catch (error) {
+            if (error === BOOT_SKIP) {
+                warn(`[ExtensionManager] Starting without ${extensionName}: it was skipped while it was still being set up.`, false, { id: 'ember-core.extension-manager.skipped' });
+                this.bootState.unavailableExtensions.push({ name: extensionName, label, reason: 'skipped' });
+                setup.catch((lateError) => console.error(`[ExtensionManager] Failed to load or run extension.js for ${extensionName}:`, lateError));
+            } else if (error) {
                 console.error(`[ExtensionManager] Failed to load or run extension.js for ${extensionName}:`, error);
+                this.bootState.unavailableExtensions.push({ name: extensionName, label, reason: 'failed' });
             }
         }
+
+        bootReport('account');
 
         // Execute boot callbacks and mark boot as complete
         await universe.executeBootCallbacks();
@@ -848,6 +825,73 @@ export default class ExtensionManagerService extends Service.extend(Evented) {
         const setupEndTime = performance.now();
         const totalTime = (setupEndTime - setupStartTime).toFixed(2);
         debug(`[ExtensionManager] All ${extensions.length} extensions setup completed in ${totalTime}ms`);
+    }
+
+    /**
+     * The extensions start-up went on without, because their setup failed or was skipped
+     * from the start screen.
+     *
+     * @returns {Array<{name: String, label: String, reason: String}>}
+     */
+    get unavailableExtensions() {
+        return this.bootState.unavailableExtensions ?? [];
+    }
+
+    /**
+     * Waits for an extension's setup, or for the person at the start screen to go on
+     * without it (`BOOT_SKIP`). A skipped setup carries on in the background.
+     *
+     * @private
+     */
+    #unlessSkipped(setup) {
+        return new Promise((resolve, reject) => {
+            const skip = () => resolve(BOOT_SKIP);
+            window.addEventListener(BOOT_SKIP, skip, { once: true });
+            setup.then(resolve, reject).finally(() => window.removeEventListener(BOOT_SKIP, skip));
+        });
+    }
+
+    /**
+     * Loads one extension's extension.js and runs it.
+     *
+     * @private
+     */
+    async #setupExtension(extensionName, loader, appInstance, universe, extStartTime) {
+        // Use dynamic import() via the loader function
+        const module = await loader();
+
+        const setup = module.default ?? module;
+        let executed = false;
+
+        // Handle function export
+        if (typeof setup === 'function') {
+            await setup(appInstance, universe);
+            executed = true;
+        }
+        // Handle object export
+        else if (typeof setup === 'object' && setup !== null) {
+            // Run setupExtension hook (before engine loads)
+            if (typeof setup.setupExtension === 'function') {
+                await setup.setupExtension(appInstance, universe);
+                executed = true;
+            }
+
+            // Store onEngineLoaded hook (runs after engine loads)
+            if (typeof setup.onEngineLoaded === 'function') {
+                this.#storeEngineLoadedHook(extensionName, setup.onEngineLoaded);
+                executed = true;
+            }
+        }
+
+        const extEndTime = performance.now();
+        const totalTime = (extEndTime - extStartTime).toFixed(2);
+        debug(`[ExtensionManager] ${extensionName} setup completed in ${totalTime}ms`);
+
+        if (!executed) {
+            warn(`[ExtensionManager] ${extensionName}/extension did not export a function or valid object with setupExtension/onEngineLoaded.`, false, {
+                id: 'ember-core.extension-manager.invalid-export',
+            });
+        }
     }
 
     /**

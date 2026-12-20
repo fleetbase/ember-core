@@ -1,8 +1,8 @@
 import Base from 'ember-simple-auth/authenticators/base';
 import { inject as service } from '@ember/service';
 import { debug } from '@ember/debug';
-import { later } from '@ember/runloop';
 import getWithDefault from '../utils/get-with-default';
+import { waitToRetry } from '../utils/boot-report';
 
 /**
  * Milliseconds to wait before each retry of `auth/session` when the server could not
@@ -16,10 +16,6 @@ export const RESTORE_RETRY_DELAYS = [1000, 2000, 4000, 6000];
 function isRejectedToken(error) {
     const status = Number(error?.status);
     return status === 401 || status === 403;
-}
-
-function wait(ms) {
-    return new Promise((resolve) => later(resolve, ms));
 }
 
 export class AuthenticationError extends Error {
@@ -90,7 +86,7 @@ export default class FleetbaseAuthenticator extends Base {
                     return data;
                 }
 
-                await wait(RESTORE_RETRY_DELAYS[attempt]);
+                await waitToRetry(RESTORE_RETRY_DELAYS[attempt]);
             }
         }
     }
