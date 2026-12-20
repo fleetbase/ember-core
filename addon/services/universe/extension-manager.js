@@ -791,7 +791,8 @@ export default class ExtensionManagerService extends Service.extend(Evented) {
             // Extension is an object with name, version, etc. from package.json
             const extensionName = extension.name || extension;
             const extStartTime = performance.now();
-            bootReport('module', { name: extensionLabel(extensionName), done: index, total: extensions.length });
+            const label = extensionLabel(extensionName);
+            bootReport('module', { name: label, done: index, total: extensions.length });
 
             // Lookup the loader function from the build-time generated map, then the runtime engines
             const loader = getExtensionLoader(extensionName) ?? getRuntimeExtensionLoader(extensionName);
@@ -803,17 +804,19 @@ export default class ExtensionManagerService extends Service.extend(Evented) {
                 continue;
             }
 
-            const label = extensionLabel(extensionName);
-            const setup = this.#setupExtension(extensionName, loader, appInstance, universe, extStartTime).then(() => null);
-            const error = await this.#unlessSkipped(setup).catch((error) => error ?? new Error('Unknown error'));
+            const outcome = await this.#unlessSkipped(
+                this.#setupExtension(extensionName, loader, appInstance, universe, extStartTime).then(
+                    () => 'done',
+                    (error) => {
+                        console.error(`[ExtensionManager] Failed to load or run extension.js for ${extensionName}:`, error);
+                        return 'failed';
+                    }
+                )
+            );
 
-            if (error === BOOT_SKIP) {
-                warn(`[ExtensionManager] Starting without ${extensionName}: it was skipped while it was still being set up.`, false, { id: 'ember-core.extension-manager.skipped' });
-                this.bootState.unavailableExtensions.push({ name: extensionName, label, reason: 'skipped' });
-                setup.catch((lateError) => console.error(`[ExtensionManager] Failed to load or run extension.js for ${extensionName}:`, lateError));
-            } else if (error) {
-                console.error(`[ExtensionManager] Failed to load or run extension.js for ${extensionName}:`, error);
-                this.bootState.unavailableExtensions.push({ name: extensionName, label, reason: 'failed' });
+            if (outcome !== 'done') {
+                debug(`[ExtensionManager] Starting without ${extensionName}: ${outcome}`);
+                this.bootState.unavailableExtensions.push({ name: extensionName, label, reason: outcome });
             }
         }
 
@@ -834,7 +837,7 @@ export default class ExtensionManagerService extends Service.extend(Evented) {
      * @returns {Array<{name: String, label: String, reason: String}>}
      */
     get unavailableExtensions() {
-        return this.bootState.unavailableExtensions ?? [];
+        return this.bootState.unavailableExtensions;
     }
 
     /**
@@ -844,10 +847,13 @@ export default class ExtensionManagerService extends Service.extend(Evented) {
      * @private
      */
     #unlessSkipped(setup) {
-        return new Promise((resolve, reject) => {
-            const skip = () => resolve(BOOT_SKIP);
+        return new Promise((resolve) => {
+            const skip = () => resolve('skipped');
             window.addEventListener(BOOT_SKIP, skip, { once: true });
-            setup.then(resolve, reject).finally(() => window.removeEventListener(BOOT_SKIP, skip));
+            setup.then((outcome) => {
+                window.removeEventListener(BOOT_SKIP, skip);
+                resolve(outcome);
+            });
         });
     }
 
