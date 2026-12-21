@@ -57,6 +57,9 @@ import { getExtensionMountPath } from './map-engines';
 export const RUNTIME_ENGINES_NAMESPACE = '~registry/v1';
 export const RUNTIME_ENGINES_ENDPOINT = 'engines/runtime';
 
+/** The asset type, in an engine's bundle, of a module the host downloads on use. */
+const HOST_MODULE = 'host-module';
+
 const state = {
     engines: [],
     rejected: [],
@@ -241,13 +244,91 @@ export function hasModule(name) {
 }
 
 /**
+ * The loader.js module ember-auto-import defines for a package the host downloads on use: an
+ * `import('chart.js/auto')` in the console or one of its addons gives `_eai_dyn_chart.js/auto`,
+ * whose export is the promise of the package.
+ */
+const onUseId = (name) => `_eai_dyn_${name}`;
+
+/**
+ * Whether the host has a module it only downloads when something needs it.
+ *
+ * @param {String} name
+ * @return {Boolean}
+ */
+export function isLoadedOnUse(name) {
+    return !hasModule(name) && onUseId(name) in window.requirejs.entries;
+}
+
+/**
+ * Download a module the host loads on use and define it under its own name, so an engine's
+ * bundle can import it as if the host had it from the start.
+ *
+ * @param {String} name
+ * @return {Promise<void>}
+ */
+export async function loadHostModule(name) {
+    if (hasModule(name)) {
+        return;
+    }
+
+    let exports;
+    try {
+        exports = await window.require(onUseId(name));
+    } catch (error) {
+        // loader.js keeps the failed promise. Forgetting it lets a retry ask the server again.
+        window.requirejs.unsee(onUseId(name));
+        throw error;
+    }
+
+    if (!hasModule(name)) {
+        window.define(name, [], () => exports);
+    }
+}
+
+/**
+ * The modules the host loads on use among what a module of an engine imports, followed through
+ * the modules already there.
+ *
+ * @param {String} name
+ * @return {Array<String>}
+ */
+export function findOnUseImports(name) {
+    const { entries } = window.requirejs;
+    const seen = new Set();
+    const found = new Set();
+
+    const visit = (id) => {
+        if (seen.has(id)) {
+            return;
+        }
+        seen.add(id);
+
+        const module = entries[id] ?? entries[`${id}/index`];
+        if (!module) {
+            if (isLoadedOnUse(id)) {
+                found.add(id);
+            }
+            return;
+        }
+
+        // `define.alias` modules name the module they stand for as their callback.
+        const deps = module.isAlias ? [module.id] : (module.deps ?? []);
+        deps.forEach((dep) => visit(dep.startsWith('.') ? new URL(dep, `http://host/${module.id}`).pathname.slice(1) : dep));
+    };
+    visit(name);
+
+    return [...found];
+}
+
+/**
  * The modules in `required` that the running host does not define.
  *
  * @param {Array<String>} required
  * @param {Function} has
  * @return {Array<String>}
  */
-export function findMissingModules(required, has = hasModule) {
+export function findMissingModules(required, has = (name) => hasModule(name) || isLoadedOnUse(name)) {
     return required.filter((name) => !has(name));
 }
 
@@ -373,6 +454,9 @@ async function checkCompatibility(engine, has) {
         return { name: engine.name, version: engine.version, reason: 'manifest-unavailable', error: error.message };
     }
 
+    // Downloaded together with the engine's bundle (registerRuntimeEngines).
+    engine.onUseModules = required.filter(isLoadedOnUse);
+
     const missing = findMissingModules(required, has);
     if (missing.length > 0) {
         return { name: engine.name, version: engine.version, reason: 'missing-modules', missing };
@@ -487,11 +571,11 @@ export function wrapRouterMap(Router, engines) {
  * @param {Object} [options]
  * @param {Object|Array} [options.payload] use this manifest instead of fetching it
  * @param {Document} [options.doc]
- * @param {Function} [options.has] module lookup used by the compatibility check
+ * @param {Function} [options.has] module lookup used by the compatibility check, the host's modules and those it loads on use by default
  * @param {Function} [options.load] script loader
  * @return {Promise<Array<Object>>} the accepted engines
  */
-export async function prepareRuntimeEngines(application, { payload, doc = document, has = hasModule, load = loadScript } = {}) {
+export async function prepareRuntimeEngines(application, { payload, doc = document, has, load = loadScript } = {}) {
     const candidates = parseRuntimeManifest(payload ?? (await fetchRuntimeEngines())).filter((engine) => {
         if (isBuiltInEngine(engine.name, doc)) {
             debug(`[runtime-engines] ${engine.name} is built into this console; ignoring its runtime release.`);
@@ -551,8 +635,13 @@ export async function prepareRuntimeEngines(application, { payload, doc = docume
  */
 export function createExtensionLoader(engine, assetLoader, load = loadScript) {
     return () => {
-        const ready = typeof engine.extension === 'string' ? load(engine.extension) : assetLoader.loadBundle(engine.name);
-        return ready.then(() => window.require(`${engine.name}/extension`));
+        const name = `${engine.name}/extension`;
+        const ready =
+            typeof engine.extension === 'string'
+                ? // Only what this one module imports: the rest comes with the bundle.
+                  load(engine.extension).then(() => Promise.all(findOnUseImports(name).map(loadHostModule)))
+                : assetLoader.loadBundle(engine.name);
+        return ready.then(() => window.require(name));
     };
 }
 
@@ -575,7 +664,12 @@ export function registerRuntimeEngines(appInstance) {
     const bundles = {};
 
     for (const engine of engines) {
-        bundles[engine.name] = engine.bundle;
+        const onUse = (engine.onUseModules ?? []).map((name) => ({ uri: name, type: HOST_MODULE }));
+        bundles[engine.name] = onUse.length > 0 ? { ...engine.bundle, assets: [...onUse, ...engine.bundle.assets] } : engine.bundle;
+    }
+
+    if (engines.some((engine) => engine.onUseModules?.length > 0)) {
+        assetLoader.defineLoader(HOST_MODULE, loadHostModule);
     }
 
     assetLoader.pushManifest({ bundles });

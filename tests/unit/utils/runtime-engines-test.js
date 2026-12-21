@@ -8,11 +8,14 @@ import {
     defineConfigModule,
     fetchRuntimeEngines,
     findMissingModules,
+    findOnUseImports,
     getRejectedRuntimeEngines,
     getRuntimeEngines,
     getRuntimeExtensionLoader,
     hasModule,
     isBuiltInEngine,
+    isLoadedOnUse,
+    loadHostModule,
     loadScript,
     normalizeRuntimeEngine,
     parseRuntimeManifest,
@@ -694,6 +697,82 @@ module('Unit | Utility | runtime-engines', function (hooks) {
 
             assert.deepEqual(this.bundlesLoaded, [], 'the engine stays lazy');
             assert.deepEqual(extension.default, { from: 'standalone' });
+        });
+    });
+
+    // What ember-auto-import defines for an `import('@acme/on-use')` in the host.
+    module('modules the host loads on use', function (hooks) {
+        const LIBRARY = '@acme/on-use';
+
+        hooks.beforeEach(function () {
+            this.asked = 0;
+            this.answer = () => Promise.resolve({ default: 'library' });
+            window.define(`_eai_dyn_${LIBRARY}`, [], () => {
+                this.asked += 1;
+                return this.answer();
+            });
+        });
+
+        hooks.afterEach(function () {
+            Object.keys(window.requirejs.entries)
+                .filter((name) => name.startsWith('_eai_dyn_@acme/') || name.startsWith('@acme/'))
+                .forEach((name) => delete window.requirejs.entries[name]);
+        });
+
+        test('they count as modules the host has', function (assert) {
+            assert.true(isLoadedOnUse(LIBRARY));
+            assert.false(isLoadedOnUse('@acme/nothing'));
+            assert.deepEqual(findMissingModules([LIBRARY, '@acme/nothing']), ['@acme/nothing']);
+        });
+
+        test('loading one defines it under its own name, once', async function (assert) {
+            await loadHostModule(LIBRARY);
+            await loadHostModule(LIBRARY);
+
+            assert.strictEqual(window.require(LIBRARY).default, 'library');
+            assert.false(isLoadedOnUse(LIBRARY), 'it is there now');
+            assert.strictEqual(this.asked, 1);
+        });
+
+        test('a failed download can be tried again', async function (assert) {
+            this.answer = () => Promise.reject(new Error('offline'));
+            await assert.rejects(loadHostModule(LIBRARY), /offline/);
+            assert.false(hasModule(LIBRARY));
+
+            this.answer = () => Promise.resolve({ default: 'library' });
+            await loadHostModule(LIBRARY);
+            assert.strictEqual(window.require(LIBRARY).default, 'library');
+        });
+
+        test('what a module needs is found through what it imports', function (assert) {
+            window.define('@acme/widgets-engine/helper', ['exports', LIBRARY], () => {});
+            window.define('@acme/widgets-engine/extension', ['exports', './helper', '@acme/nothing'], () => {});
+
+            assert.deepEqual(findOnUseImports('@acme/widgets-engine/extension'), [LIBRARY]);
+        });
+
+        test('they are downloaded with the bundle of an engine that needs them', async function (assert) {
+            const pushed = [];
+            const loaders = {};
+            const application = { resolveRegistration: () => consoleRouter() };
+            const load = (url) => {
+                if (url.endsWith('/routes.js')) {
+                    window.define(`${ENGINE}/routes`, [], () => ({}));
+                }
+                return Promise.resolve();
+            };
+            const [engine] = await prepareRuntimeEngines(application, {
+                payload: [rawEngine({ requires: [LIBRARY] })],
+                doc: document.implementation.createHTMLDocument(''),
+                load,
+            });
+            const assetLoader = { pushManifest: (manifest) => pushed.push(manifest), defineLoader: (type, loader) => (loaders[type] = loader) };
+
+            registerRuntimeEngines({ lookup: (name) => (name === 'service:asset-loader' ? assetLoader : undefined) });
+
+            assert.deepEqual(pushed[0].bundles[ENGINE].assets, [{ uri: LIBRARY, type: 'host-module' }, ...engine.bundle.assets]);
+            await loaders['host-module'](LIBRARY);
+            assert.true(hasModule(LIBRARY));
         });
     });
 });

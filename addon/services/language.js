@@ -43,7 +43,14 @@ export default class LanguageService extends Service {
 
     @action changeLocale(selectedLocale) {
         this.currentLocale = selectedLocale;
-        this.intl.setLocale(selectedLocale);
+
+        // The console downloads a language when it is chosen. `false` means it could not: it
+        // stays in the language it was in, and its intl service offers to try again.
+        this.intl.setLocale(selectedLocale)?.then?.((switched) => {
+            if (switched === false) {
+                this.currentLocale = this.intl.primaryLocale;
+            }
+        });
         this.saveUserLocale.perform(selectedLocale);
     }
 
