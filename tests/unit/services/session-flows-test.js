@@ -226,6 +226,16 @@ module('Unit | Service | session (flows)', function (hooks) {
             assert.strictEqual(this.invalidations, 1, 'it still invalidates');
         });
 
+        test('a failed sign out takes the overlay away and is reported to the caller', async function (assert) {
+            const overlays = document.querySelectorAll('.overloader').length;
+            this.service.session.invalidate = () => Promise.reject(new Error('offline'));
+
+            await assert.rejects(this.service.invalidateWithLoader('Ending session...'), /offline/);
+
+            assert.false(this.service.isLoaderNodeOpen);
+            assert.strictEqual(document.querySelectorAll('.overloader').length, overlays);
+        });
+
         test('the message is optional', async function (assert) {
             await this.service.invalidateWithLoader();
 

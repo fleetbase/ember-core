@@ -330,16 +330,21 @@ export default class SessionService extends SimpleAuthSessionService {
         const loaderNode = this.showLoader(loadingMessage);
         this.isLoaderNodeOpen = true;
 
-        return this.session.invalidate().then(() => {
-            later(
-                this,
-                () => {
-                    document.body.removeChild(loaderNode);
-                    this.isLoaderNodeOpen = false;
-                },
-                600
-            );
-        });
+        const removeLoader = () => {
+            loaderNode.remove();
+            this.isLoaderNodeOpen = false;
+        };
+
+        return this.session.invalidate().then(
+            () => {
+                later(this, removeLoader, 600);
+            },
+            (error) => {
+                // Still signed in: give the page back.
+                removeLoader();
+                throw error;
+            }
+        );
     }
 
     /**
