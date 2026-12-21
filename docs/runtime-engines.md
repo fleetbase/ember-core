@@ -108,6 +108,14 @@ The check is therefore a set difference: `requires.modules` minus the modules th
 - **Policy:** the default `minor` refuses a different major.minor of ember-ui or ember-core even when every module exists, because modules with the same name can change their arguments and behaviour within a minor, and the module check can't see that. Other recorded packages are refused only on a different major. `modules` checks module names only.
 - **Browser:** `prepareRuntimeEngines` repeats the module check against loader.js on every boot, so a console upgraded after the install refuses an engine it can no longer run instead of breaking on the first page that uses it. It does not repeat the version check, because the browser does not know the host's versions.
 
+### Modules the host loads on use
+
+The console does not download every package at the start: charts, calendars, the text editor, interact.js, spreadsheets and date-fns's locales come when something first needs them, with `import('chart.js/auto')` and the like. ember-auto-import then defines `_eai_dyn_chart.js/auto` instead of `chart.js/auto`. An engine whose bundle imports `chart.js/auto` keeps working, unchanged:
+
+- The module counts as one the host has, in the browser's check and in `host-modules.json`.
+- It is added to the engine's bundle in the asset loader (asset type `host-module`), so it is downloaded with the engine and defined under its own name before the engine's modules run. If it cannot be downloaded the bundle fails to load, as with any other of its files, and can be tried again.
+- What a standalone `extension.js` itself imports is loaded before it runs, at boot. Keep such imports out of it.
+
 Releases therefore need a build per supported ember-ui/ember-core minor. `compat.console` in the registry should state that minor.
 
 ## Lazy loading

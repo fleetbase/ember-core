@@ -47,6 +47,9 @@ export default class CurrentUserService extends Service.extend(Evented) {
     @tracked whoisData = {};
     @tracked locale = 'en-us';
 
+    /** Settles once the language last set is there: the console downloads all but English on use. */
+    localeReady = null;
+
     @storageFor('user-options') options;
     @storageFor('local-cache') cache;
     @alias('userSnapshot.id') id;
@@ -294,7 +297,7 @@ export default class CurrentUserService extends Service.extend(Evented) {
 
     setLocale(locale) {
         this.setOption('locale', locale);
-        this.intl.setLocale(locale);
+        this.localeReady = this.intl.setLocale(locale);
         this.locale = locale;
 
         return this;
@@ -428,6 +431,9 @@ export default class CurrentUserService extends Service.extend(Evented) {
         } else {
             await this.loadLocale();
         }
+
+        // The page after this is drawn in that language, not first in the one before it.
+        await this.localeReady;
     }
 
     /**
