@@ -1,4 +1,5 @@
 import config from 'ember-get-config';
+import fetchWithEarlyResponse from './early-response';
 
 export default async function fleetbaseApiFetch(method, uri, params = {}, fetchOptions = {}) {
     // Prepare base URL
@@ -69,7 +70,7 @@ export default async function fleetbaseApiFetch(method, uri, params = {}, fetchO
 
     try {
         // Make the fetch request
-        const response = await fetch(`${baseUrl}/${uri}`, options);
+        const response = await fetchWithEarlyResponse(`${baseUrl}/${uri}`, options);
 
         // Check if the response is OK (status in the range 200-299)
         if (!response.ok) {
