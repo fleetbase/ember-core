@@ -92,6 +92,7 @@ export function resolveBackdrop(registrations, routeName) {
 export default class BackdropService extends Service {
     @service router;
     @service universe;
+    @service consoleLock;
 
     /**
      * Bumped on every change so getters recompute. Bookkeeping is kept untracked
@@ -130,12 +131,16 @@ export default class BackdropService extends Service {
 
     /**
      * The backdrop registration for the current route, or null for the dot-grid canvas.
+     * A locked console (`consoleLock`) shows no map.
      *
      * @computed active
      * @returns {Object|null} `{ name, component, routes, priority, keepAlive }`
      */
     get active() {
         this._version;
+        if (this.consoleLock.isLocked) {
+            return null;
+        }
         return resolveBackdrop(this.#registrations(), this.router.currentRouteName ?? null);
     }
 
@@ -147,6 +152,9 @@ export default class BackdropService extends Service {
      * @returns {Array<Object>} Backdrop registrations
      */
     get mounted() {
+        if (this.consoleLock.isLocked) {
+            return [];
+        }
         const active = this.active;
         return this.#registrations().filter((registration) => registration === active || (registration.keepAlive && this.#activated.has(registration.name)));
     }

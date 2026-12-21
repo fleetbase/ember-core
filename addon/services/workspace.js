@@ -457,6 +457,7 @@ export default class WorkspaceService extends Service.extend(Evented) {
     @service fetch;
     @service appCache;
     @service universe;
+    @service consoleLock;
     @service('context-bar') contextBar;
 
     @tracked _workspaces = [];
@@ -761,6 +762,10 @@ export default class WorkspaceService extends Service.extend(Evented) {
      * @returns {WorkspaceTab|null}
      */
     openTab(routeOrUrl, { models = [], query = {}, title, background = false, leaveAt } = {}) {
+        if (this.consoleLock.isLocked) {
+            return null;
+        }
+
         const ws = this.#ensureWorkspace();
         const location = this.#locate(routeOrUrl, models, query);
         if (!location) {
@@ -844,6 +849,10 @@ export default class WorkspaceService extends Service.extend(Evented) {
      * @returns {WorkspaceTab|null}
      */
     focusTab(id) {
+        if (this.consoleLock.isLocked) {
+            return null;
+        }
+
         const ws = this.activeWorkspace;
         const tab = ws?.tabs.find((open) => open.id === id);
         if (!tab) {
@@ -1104,7 +1113,7 @@ export default class WorkspaceService extends Service.extend(Evented) {
      */
     openSplit(url, { title, ratio } = {}) {
         const tab = this.activeTab;
-        if (!tab || !isPath(url)) {
+        if (!tab || !isPath(url) || this.consoleLock.isLocked) {
             return null;
         }
         url = this.splitUrlFor(url);
@@ -1268,7 +1277,7 @@ export default class WorkspaceService extends Service.extend(Evented) {
      */
     switchWorkspace(id) {
         const ws = this._workspaces.find((open) => open.id === id);
-        if (!ws) {
+        if (!ws || this.consoleLock.isLocked) {
             return null;
         }
 
@@ -1409,7 +1418,7 @@ export default class WorkspaceService extends Service.extend(Evented) {
      */
     async unparkPanel(id) {
         const owner = this.tabs.find((tab) => tab.parked.some((panel) => panel.id === id));
-        if (!owner) {
+        if (!owner || this.consoleLock.isLocked) {
             return null;
         }
 
@@ -1505,6 +1514,15 @@ export default class WorkspaceService extends Service.extend(Evented) {
     #onRouteDidChange() {
         this.routeSettled = true;
 
+        // Locked, the console is one page at a time: the tabs keep the pages they had
+        // for when it opens again, and none becomes the page the lock sent them to.
+        if (this.consoleLock.isLocked) {
+            this.#pendingFocus = null;
+            this.switchingToId = null;
+            this.#needsAdopt = true;
+            return;
+        }
+
         if (!this.isRestored || !isTrackedRoute(this.router.currentRouteName)) {
             return;
         }
@@ -1573,6 +1591,12 @@ export default class WorkspaceService extends Service.extend(Evented) {
      * where that list's window was last snapped, or on the left half (3).
      */
     #adoptCurrentRoute({ except = null, home = null } = {}) {
+        // Restored while locked: the page is taken in once the console is open again.
+        if (this.consoleLock.isLocked) {
+            this.#needsAdopt = true;
+            return null;
+        }
+
         if (!isTrackedRoute(this.router.currentRouteName)) {
             return null;
         }

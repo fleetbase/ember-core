@@ -30,6 +30,7 @@ import {
     MAX_KEPT_QUERIES,
     stableKey,
 } from '@fleetbase/ember-core/services/workspace';
+import { consoleLockState } from '@fleetbase/ember-core/services/console-lock';
 
 /**
  * The workspace service keeps taskbar tabs in named workspaces. Tests drive a
@@ -864,6 +865,8 @@ module('Unit | Service | workspace', function (hooks) {
 
         test('listeners are removed on destroy, and a router without events is tolerated', async function (assert) {
             const service = await this.boot();
+            // The console lock it reads listens to the router too.
+            this.owner.lookup('service:console-lock').destroy();
             service.destroy();
             await settled();
             assert.false(this.router.has('routeDidChange'));
@@ -874,6 +877,59 @@ module('Unit | Service | workspace', function (hooks) {
             assert.ok(bare);
             bare.destroy();
             await settled();
+        });
+    });
+
+    module('while the console is locked', function (hooks) {
+        const LOCK = { routes: ['console.settings'], landing: { route: 'console.settings' }, reason: 'Subscription ended' };
+
+        hooks.beforeEach(function () {
+            this.router.transitionTo = (route) => this.router.go(route, '/settings');
+            this.lock = this.owner.lookup('service:console-lock');
+        });
+
+        hooks.afterEach(function () {
+            consoleLockState.locks = [];
+        });
+
+        test('the tabs keep their pages, and follow the router again once it opens', async function (assert) {
+            const service = await this.boot();
+            const tab = service.activeTab;
+
+            this.lock.lock('test', LOCK);
+            assert.strictEqual(this.router.currentURL, '/settings', 'the lock led away');
+            assert.strictEqual(tab.url, '/fleet-ops', 'the tab did not go along');
+            assert.strictEqual(service.tabs.length, 1);
+
+            this.lock.unlock('test');
+            this.go('/iam');
+            assert.strictEqual(service.activeTab.url, '/iam');
+            assert.true(
+                service.tabs.some((open) => open.url === '/fleet-ops'),
+                'the page it had is still there'
+            );
+        });
+
+        test('nothing opens in a tab, a split or a workspace', async function (assert) {
+            const service = await this.boot();
+            this.lock.lock('test', LOCK);
+
+            assert.strictEqual(service.openTab('/iam'), null);
+            assert.strictEqual(service.focusTab(service.activeTab.id), null);
+            assert.strictEqual(service.openSplit('/iam'), null);
+            assert.strictEqual(service.switchWorkspace(service.activeWorkspace.id), null);
+            assert.strictEqual(await service.unparkPanel('p1'), null);
+            assert.strictEqual(service.tabs.length, 1);
+        });
+
+        test('restoring adds no tab for the page the lock led to', async function (assert) {
+            this.lock.lock('test', LOCK);
+            const service = await this.boot();
+            assert.strictEqual(service.tabs.length, 0);
+
+            this.lock.unlock('test');
+            this.go('/iam');
+            assert.strictEqual(service.activeTab.url, '/iam');
         });
     });
 

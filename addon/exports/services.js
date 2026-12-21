@@ -32,6 +32,7 @@ export const services = [
     'context-bar',
     'backdrop',
     'workspace',
+    'console-lock',
     'shell',
     'events',
     'intl',

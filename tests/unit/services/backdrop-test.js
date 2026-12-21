@@ -6,6 +6,7 @@ import Evented from '@ember/object/evented';
 import { tracked } from '@glimmer/tracking';
 import { destroy } from '@ember/destroyable';
 import { settled } from '@ember/test-helpers';
+import { consoleLockState } from '@fleetbase/ember-core/services/console-lock';
 import { MERGED_KEYS, routeMatches, resolveBackdrop } from '@fleetbase/ember-core/services/backdrop';
 
 /**
@@ -77,6 +78,19 @@ module('Unit | Service | backdrop', function (hooks) {
             assert.strictEqual(this.service.active, null);
             assert.deepEqual(this.service.mounted, []);
             assert.false(this.service.isActive('map'));
+        });
+
+        test('a locked console has no backdrop, not even a kept one', function (assert) {
+            this.universe.registerBackdrop('map', 'map-component', { routes: ['console.fleet-ops'] });
+            transitionTo(this.router, 'console.fleet-ops');
+            assert.strictEqual(this.service.mounted.length, 1);
+
+            consoleLockState.locks = [{ id: 'test', routes: [], landing: { route: 'console.settings', models: [] }, reason: null }];
+            assert.strictEqual(this.service.active, null);
+            assert.deepEqual(this.service.mounted, []);
+
+            consoleLockState.locks = [];
+            assert.strictEqual(this.service.mounted.length, 1, 'it is back once unlocked');
         });
 
         test('the active backdrop follows the route and late registrations', function (assert) {
