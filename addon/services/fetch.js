@@ -14,6 +14,7 @@ import config from 'ember-get-config';
 import corslite from '../utils/corslite';
 import getMimeType from '../utils/get-mime-type';
 import download from '../utils/download';
+import fetchWithEarlyResponse from '../utils/early-response';
 import getUserOptions from '../utils/get-user-options';
 import isEmptyObject from '../utils/is-empty-object';
 import isObject from '../utils/is-object';
@@ -317,13 +318,15 @@ export default class FetchService extends Service {
         const url = options.externalRequest === true ? path : [host, namespace, path].filter(Boolean).join('/');
 
         return new Promise((resolve, reject) => {
-            return fetch(url, {
+            const init = {
                 method,
                 mode: options.mode || 'cors',
                 credentials: options.credentials || this.credentials,
                 headers,
                 ...data,
-            })
+            };
+
+            return fetchWithEarlyResponse(url, init, (...args) => fetch(...args))
                 .then(this.parseJSON)
                 .then((response) => {
                     if (response.ok) {

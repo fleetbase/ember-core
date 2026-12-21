@@ -110,11 +110,11 @@ The check is therefore a set difference: `requires.modules` minus the modules th
 
 ### Modules the host loads on use
 
-The console does not download every package at the start: charts, calendars, the text editor, interact.js, spreadsheets and date-fns's locales come when something first needs them, with `import('chart.js/auto')` and the like. ember-auto-import then defines `_eai_dyn_chart.js/auto` instead of `chart.js/auto`. An engine whose bundle imports `chart.js/auto` keeps working, unchanged:
+The console does not download every package at the start: charts, calendars, the text editor, interact.js, spreadsheets, whole Font Awesome packs and date-fns's locales come when something first needs them, with `import('chart.js/auto')` and the like. ember-auto-import then defines `_eai_dyn_chart.js/auto` instead of `chart.js/auto`. An engine whose bundle imports `chart.js/auto` keeps working, unchanged:
 
 - The module counts as one the host has, in the browser's check and in `host-modules.json`.
 - It is added to the engine's bundle in the asset loader (asset type `host-module`), so it is downloaded with the engine and defined under its own name before the engine's modules run. If it cannot be downloaded the bundle fails to load, as with any other of its files, and can be tried again.
-- What a standalone `extension.js` itself imports is loaded before it runs, at boot. Keep such imports out of it.
+- What a standalone `extension.js` itself imports is loaded before it runs, at boot. Keep such imports out of it. Import one icon as `@fortawesome/free-solid-svg-icons/faTruck`, or give its name to `<FaIcon>`, which needs no import.
 
 Releases therefore need a build per supported ember-ui/ember-core minor. `compat.console` in the registry should state that minor.
 

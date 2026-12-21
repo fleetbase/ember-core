@@ -10,6 +10,7 @@ import { dasherize } from '@ember/string';
 import { pluralize } from 'ember-inflector';
 import { decompress as decompressJson } from 'compress-json';
 import getUserOptions from '../utils/get-user-options';
+import fetchWithEarlyResponse from '../utils/early-response';
 import config from 'ember-get-config';
 
 /* istanbul ignore if -- runs at import; whichever of adapters/application or services/fetch loads first sets the host, so the other can never enter */
@@ -144,6 +145,17 @@ export default class ApplicationAdapter extends RESTAdapter {
         ajaxOptions.credentials = this.credentials;
 
         return ajaxOptions;
+    }
+
+    /**
+     * Ember Data's own request, or the answer the console's page already asked for while its
+     * scripts were downloading (utils/early-response).
+     *
+     * @param {Object} options
+     * @return {Promise<Response>}
+     */
+    _fetchRequest(options) {
+        return fetchWithEarlyResponse(options.url, options, () => super._fetchRequest(options));
     }
 
     /**
