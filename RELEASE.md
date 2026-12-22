@@ -22,6 +22,12 @@
 
 - An unreachable API no longer signs the console out, and a sign-out that fails takes its overlay away.
 - A virtual route's crumb is its menu item's title, not "Virtual".
+- Chat channels take the unread count the server reports.
+
+---
+## Quality
+
+- Every file is covered at 100% (statements, branches, functions and lines); the new services ship with their tests.
 
 ---
 ## Upgrading
