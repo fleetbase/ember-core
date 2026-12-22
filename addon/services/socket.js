@@ -250,7 +250,7 @@ export default class SocketService extends Service {
             return null;
         }
 
-        // The session ended while the request was in flight.
+        // The session or organization changed while the request was in flight.
         if (generation !== this.generation) {
             return null;
         }
@@ -294,6 +294,13 @@ export default class SocketService extends Service {
         this.cancelRefresh();
     }
 
+    resetTokenForIdentityChange() {
+        // Detach the pending request and prevent its result from repopulating the cache.
+        this.generation++;
+        this.tokenRequest = null;
+        this.forgetToken();
+    }
+
     /**
      * Fetches a new token and, when connected, authenticates the open socket with
      * it. When the socket is not connected the new token simply waits in memory
@@ -328,7 +335,7 @@ export default class SocketService extends Service {
         }
 
         if (force) {
-            this.forgetToken();
+            this.resetTokenForIdentityChange();
         }
 
         // Not connected (logged out earlier, or between reconnect attempts): the
@@ -554,9 +561,7 @@ export default class SocketService extends Service {
      * nothing keeps flowing to a signed-out console. The next login reconnects.
      */
     handleLogout() {
-        this.generation++;
-        this.tokenRequest = null;
-        this.forgetToken();
+        this.resetTokenForIdentityChange();
         this.pendingChannels.clear();
         this.retriedChannels.clear();
         this.recoveryLog = [];
