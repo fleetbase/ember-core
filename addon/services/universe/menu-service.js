@@ -223,6 +223,8 @@ export default class MenuService extends Service.extend(Evented) {
 
                     // ── Behaviour ─────────────────────────────────────────────
                     onClick: sc.onClick ?? null,
+                    // Shortcuts that share a route (told apart by query params) say when they are current.
+                    activeWhen: typeof sc.activeWhen === 'function' ? sc.activeWhen : null,
                     disabled: sc.disabled ?? false,
                     // Shortcuts without their own permission inherit the parent's,
                     // so the header never offers a module the user cannot open.
