@@ -16,7 +16,7 @@ export const EARLY_RESPONSE_AGE = 120000;
  *   the answer, or to null when it is of no use
  */
 export function takeEarlyResponse(url, token = null) {
-    const requests = typeof window === 'undefined' ? null : window.fleetbaseEarly;
+    const requests = globalThis.fleetbaseEarly;
     const key = String(url).replace(/\?$/, '');
     const request = requests?.[key];
     if (!request) {

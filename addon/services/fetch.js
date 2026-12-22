@@ -516,7 +516,6 @@ export default class FetchService extends Service {
      * @type {Map<String, Object>}
      */
     #memoryCache = new Map();
-    #prunedLegacyCache = false;
 
     #readCachedResponse(cacheKey) {
         if (this.#memoryCache.has(cacheKey)) {
@@ -577,11 +576,6 @@ export default class FetchService extends Service {
      * Runs once, when the service starts.
      */
     #pruneLegacyCache() {
-        if (this.#prunedLegacyCache) {
-            return;
-        }
-        this.#prunedLegacyCache = true;
-
         const content = this.localCache.get('content') ?? {};
         // Legacy keys were the bare dasherized path; app-cache keys carry `user:company:`.
         const legacy = Object.keys(content).filter((key) => !key.includes(':') && key.endsWith('-version') && content[key.slice(0, -'-version'.length)] !== undefined);
