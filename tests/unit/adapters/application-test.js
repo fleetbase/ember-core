@@ -160,6 +160,46 @@ module('Unit | Adapter | application', function (hooks) {
         });
     });
 
+    module('_fetchRequest', function (hooks) {
+        const URL = 'https://api.test/int/v1/users/me';
+
+        hooks.beforeEach(function () {
+            this.early = window.fleetbaseEarly;
+            this.fetch = window.fetch;
+            this.fetched = [];
+            window.fetch = (url, options) => {
+                this.fetched.push({ url, method: options.method });
+                return Promise.resolve(new Response(JSON.stringify('fetched')));
+            };
+        });
+
+        hooks.afterEach(function () {
+            window.fleetbaseEarly = this.early;
+            window.fetch = this.fetch;
+        });
+
+        test('a GET the page already asked for takes that answer', async function (assert) {
+            window.fleetbaseEarly = { [URL]: { response: Promise.resolve(new Response(JSON.stringify('early'))), token: null, at: Date.now() } };
+
+            const response = await this.buildAdapter()._fetchRequest({ url: URL, method: 'GET', headers: {} });
+
+            assert.strictEqual(await response.json(), 'early');
+            assert.deepEqual(this.fetched, [], 'nothing was fetched');
+        });
+
+        test('anything else is Ember Data’s own request', async function (assert) {
+            window.fleetbaseEarly = undefined;
+            const adapter = this.buildAdapter();
+
+            assert.strictEqual(await (await adapter._fetchRequest({ url: URL, method: 'GET', headers: {} })).json(), 'fetched');
+            assert.strictEqual(await (await adapter._fetchRequest({ url: URL, method: 'POST', headers: {} })).json(), 'fetched');
+            assert.deepEqual(this.fetched, [
+                { url: URL, method: 'GET' },
+                { url: URL, method: 'POST' },
+            ]);
+        });
+    });
+
     module('pathForType', function () {
         test('it pluralizes and dasherizes the model name', function (assert) {
             const adapter = this.buildAdapter();

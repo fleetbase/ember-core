@@ -57,4 +57,9 @@ module('Unit | Utility | early-response', function (hooks) {
         window.fleetbaseEarly = undefined;
         assert.strictEqual(await this.get(), 'late');
     });
+
+    test('without a request to fall back on, the early answer still serves', async function (assert) {
+        this.ask(answer('early'));
+        assert.strictEqual(await (await fetchWithEarlyResponse(URL)).json(), 'early');
+    });
 });

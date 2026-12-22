@@ -134,6 +134,58 @@ module('Unit | Service | universe/menu-service (branches)', function (hooks) {
         });
     });
 
+    module('header shortcuts that share a route', function () {
+        test('a shortcut keeps the activeWhen it is given, and only a function', function (assert) {
+            const activeWhen = (route) => route.queryParams?.status === 'active';
+            const item = new MenuItem('Orders', 'console.orders').withSlug('orders');
+            item.withShortcuts([
+                { title: 'Active orders', slug: 'active-orders', queryParams: { status: 'active' }, activeWhen },
+                { title: 'All orders', slug: 'all-orders', activeWhen: 'always' },
+            ]);
+
+            this.service.registerHeaderMenuItem(item);
+
+            const shortcut = (slug) => this.itemsIn('header').find((i) => i._registryKey === slug);
+            assert.strictEqual(shortcut('active-orders').activeWhen, activeWhen);
+            assert.strictEqual(shortcut('all-orders').activeWhen, null);
+        });
+    });
+
+    module('admin menu panels given as plain objects', function () {
+        test('a panel object without a title is stored as given, with no items', function (assert) {
+            this.service.registerAdminMenuPanel({ slug: 'billing' });
+
+            const [panel] = this.registry.getRegistry('console:admin', 'menu-panel');
+            assert.strictEqual(panel.slug, 'billing');
+            assert.deepEqual(panel.items, []);
+        });
+
+        test('a panel without a slug joins no other', function (assert) {
+            this.service.registerAdminMenuPanel({ items: [{ title: 'Plans', slug: 'plans' }] });
+            this.service.registerAdminMenuPanel({ items: [{ title: 'Invoices', slug: 'invoices' }] });
+
+            const panels = this.registry.getRegistry('console:admin', 'menu-panel');
+            assert.strictEqual(panels.length, 1, 'both are keyed by the missing slug, so the later replaces the earlier');
+            assert.deepEqual(
+                panels[0].items.map((item) => item.view),
+                ['invoices']
+            );
+        });
+
+        test('joining a panel registered without items adds the new items', function (assert) {
+            this.registry.register('console:admin', 'menu-panel', 'billing', { slug: 'billing', title: 'Billing' });
+
+            this.service.registerAdminMenuPanel({ slug: 'billing', items: [{ title: 'Plans', slug: 'plans' }] });
+
+            const [panel] = this.registry.getRegistry('console:admin', 'menu-panel');
+            assert.strictEqual(panel.title, 'Billing');
+            assert.deepEqual(
+                panel.items.map((item) => item.view),
+                ['plans']
+            );
+        });
+    });
+
     module('registerMenuItem defaults', function () {
         test('the route is derived from the registry name when none is given', function (assert) {
             this.service.registerMenuItem('fleet-ops', 'Drivers');

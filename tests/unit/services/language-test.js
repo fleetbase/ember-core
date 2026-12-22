@@ -25,6 +25,14 @@ module('Unit | Service | language', function (hooks) {
                 locales = ['en-us', 'fr-fr'];
                 primaryLocale = 'en-us';
                 setLocale(locale) {
+                    if (testContext.download) {
+                        return testContext.download.then((switched) => {
+                            if (switched !== false) {
+                                this.primaryLocale = locale;
+                            }
+                            return switched;
+                        });
+                    }
                     this.primaryLocale = locale;
                     testContext.localeChangedCallbacks.forEach((callback) => callback());
                 }
@@ -132,6 +140,32 @@ module('Unit | Service | language', function (hooks) {
         await settled();
 
         assert.strictEqual(service.currentLocale, 'fr-fr');
+        assert.deepEqual(this.posted, [{ uri: 'users/locale', payload: { locale: 'fr-fr' } }]);
+    });
+
+    test('a language that downloads keeps the choice', async function (assert) {
+        this.download = Promise.resolve(true);
+        const service = this.owner.lookup('service:language');
+        await settled();
+
+        service.changeLocale('fr-fr');
+        await this.download;
+        await settled();
+
+        assert.strictEqual(service.currentLocale, 'fr-fr');
+    });
+
+    test('a language that cannot be downloaded leaves the console in the one it was in', async function (assert) {
+        this.download = Promise.resolve(false);
+        const service = this.owner.lookup('service:language');
+        await settled();
+
+        service.changeLocale('fr-fr');
+        assert.strictEqual(service.currentLocale, 'fr-fr', 'chosen at once');
+        await this.download;
+        await settled();
+
+        assert.strictEqual(service.currentLocale, 'en-us', 'back to the language intl still has');
         assert.deepEqual(this.posted, [{ uri: 'users/locale', payload: { locale: 'fr-fr' } }]);
     });
 
