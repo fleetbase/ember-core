@@ -47,6 +47,9 @@ export default class CurrentUserService extends Service.extend(Evented) {
     @tracked whoisData = {};
     @tracked locale = 'en-us';
 
+    /** Settles once the language last set is there: the console downloads all but English on use. */
+    localeReady = null;
+
     @storageFor('user-options') options;
     @storageFor('local-cache') cache;
     @alias('userSnapshot.id') id;
@@ -131,17 +134,24 @@ export default class CurrentUserService extends Service.extend(Evented) {
             throw NoUserAuthenticatedError;
         }
 
+        // The organizations request does not depend on the user record, so it runs alongside
+        // it; its outcome is applied (or reported) only once the user has loaded, so an
+        // expired session reports one failure, not two.
+        const organizations = this.#requestOrganizations();
+
         try {
             const user = await this.store.queryRecord('user', { me: true });
 
             // set user
             await this.setUser(user);
 
-            // Load user whois data
-            await this.loadWhois();
+            // Load user whois data: a third-party lookup (up to 5 s when blocked) that only
+            // feeds location defaults, so it is not waited for. `whoisData` updates when it
+            // arrives; until then the last stored result answers.
+            this.loadWhois().catch((error) => debug(`Error loading whois : ${error.message}`));
 
             // Load user organizations
-            await this.loadOrganizations();
+            await this.loadOrganizations(organizations);
 
             // Optional callback
             if (typeof options?.onUserResolved === 'function') {
@@ -172,9 +182,31 @@ export default class CurrentUserService extends Service.extend(Evented) {
         }
     }
 
-    async loadOrganizations() {
+    /**
+     * Starts the organizations request; settles with `{ organizations }` or `{ error }`.
+     *
+     * @return {Promise<Object>}
+     */
+    #requestOrganizations() {
+        return this.fetch.get('auth/organizations', {}, { normalizeToEmberData: true, normalizeModelType: 'company' }).then(
+            (organizations) => ({ organizations }),
+            (error) => ({ error })
+        );
+    }
+
+    /**
+     * Loads the user's organizations, or applies a request already started with them.
+     *
+     * @param {Promise<Object>} [request] from `#requestOrganizations()`
+     * @return {Promise<Array|undefined>}
+     */
+    async loadOrganizations(request = this.#requestOrganizations()) {
         try {
-            const organizations = await this.fetch.get('auth/organizations', {}, { normalizeToEmberData: true, normalizeModelType: 'company' });
+            const { organizations, error } = await request;
+            if (error) {
+                throw error;
+            }
+
             this.setOption('organizations', organizations);
             this.organizations = organizations;
 
@@ -265,7 +297,7 @@ export default class CurrentUserService extends Service.extend(Evented) {
 
     setLocale(locale) {
         this.setOption('locale', locale);
-        this.intl.setLocale(locale);
+        this.localeReady = this.intl.setLocale(locale);
         this.locale = locale;
 
         return this;
@@ -399,6 +431,9 @@ export default class CurrentUserService extends Service.extend(Evented) {
         } else {
             await this.loadLocale();
         }
+
+        // The page after this is drawn in that language, not first in the one before it.
+        await this.localeReady;
     }
 
     /**

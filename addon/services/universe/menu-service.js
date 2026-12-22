@@ -16,6 +16,27 @@ import MenuPanel from '../../contracts/menu-panel';
  * @class MenuService
  * @extends Service
  */
+
+/** The fields of a registered panel that hold a value, so a later registration only fills the gaps. */
+function definedOnly(panel) {
+    return Object.fromEntries(Object.entries(panel).filter(([, value]) => value !== null && value !== undefined));
+}
+
+/** Options a panel registered by title can carry beyond slug, icon and priority. */
+function panelExtras(options) {
+    const extras = {};
+    if (options.description) extras.description = options.description;
+    if (options.group !== undefined) extras.group = options.group === true;
+    return extras;
+}
+
+/** Whether a registration states an order, rather than taking the default. */
+function hasGivenPriority(panelOrTitle, options) {
+    if (options.priority !== undefined) return true;
+    if (panelOrTitle instanceof MenuPanel) return panelOrTitle._options?.priority !== undefined;
+    return typeof panelOrTitle === 'object' && panelOrTitle !== null && panelOrTitle.priority !== undefined;
+}
+
 export default class MenuService extends Service.extend(Evented) {
     @service('universe/registry-service') registry;
     @service universe;
@@ -85,6 +106,11 @@ export default class MenuService extends Service.extend(Evented) {
                 else if (key === 'wrapperClass') menuItem.withWrapperClass(options[key]);
                 else if (key === 'queryParams') menuItem.withQueryParams(options[key]);
                 else if (key === 'onClick') menuItem.withOnClick(options[key]);
+                else if (key === 'color') menuItem.withColor(options[key]);
+                else if (key === 'status') menuItem.withStatus(options[key]);
+                else if (key === 'badge') menuItem.withBadge(options[key]);
+                else if (key === 'shortcut') menuItem.withShortcut(options[key]);
+                else if (key === 'group') menuItem.inGroup(options[key]);
                 else menuItem.setOption(key, options[key]);
             });
 
@@ -120,6 +146,11 @@ export default class MenuService extends Service.extend(Evented) {
             return input;
         }
 
+        // A definition object gets a panel's defaults (its slug above all), so it can be joined.
+        if (typeof input === 'object' && input !== null) {
+            return new MenuPanel(input).toObject();
+        }
+
         if (typeof input === 'string') {
             const panel = new MenuPanel(input, items);
 
@@ -127,7 +158,7 @@ export default class MenuService extends Service.extend(Evented) {
             if (options.icon) panel.withIcon(options.icon);
             if (options.priority) panel.withPriority(options.priority);
 
-            return panel.toObject();
+            return { ...panel.toObject(), ...panelExtras(options) };
         }
 
         return input;
@@ -192,12 +223,23 @@ export default class MenuService extends Service.extend(Evented) {
 
                     // ── Behaviour ─────────────────────────────────────────────
                     onClick: sc.onClick ?? null,
+                    // Shortcuts that share a route (told apart by query params) say when they are current.
+                    activeWhen: typeof sc.activeWhen === 'function' ? sc.activeWhen : null,
                     disabled: sc.disabled ?? false,
                     // Shortcuts without their own permission inherit the parent's,
                     // so the header never offers a module the user cannot open.
                     permission: sc.permission ?? menuItem.permission ?? null,
                     type: sc.type ?? 'default',
                     buttonType: sc.buttonType ?? null,
+
+                    // ── Dock metadata (shell phase 2) ─────────────────────────
+                    // Colour and group follow the parent module; status, badge
+                    // and keyboard shortcut belong to the shortcut itself.
+                    color: sc.color ?? menuItem.color ?? null,
+                    group: sc.group ?? menuItem.group ?? null,
+                    status: MenuItem.normalizeStatus(sc.status),
+                    badge: sc.badge ?? null,
+                    shortcut: sc.shortcut ?? null,
 
                     // ── Styling ───────────────────────────────────────────────
                     class: sc.class ?? null,
@@ -271,7 +313,19 @@ export default class MenuService extends Service.extend(Evented) {
     }
 
     /**
-     * Register an admin menu panel
+     * Register an admin menu panel: a group of pages in System admin.
+     *
+     * Registering a slug that is already registered joins that panel instead of
+     * replacing it: the new items are added to the ones it has (an item with the
+     * same slug replaces the earlier one), and the panel keeps the title, icon,
+     * description and order it was first registered with, filling in only what
+     * that registration left out. This is how an extension adds a page to a core
+     * group (Fleet-Ops' Navigator app joins `platform`) or to another
+     * extension's group.
+     *
+     * Options: `slug`, `icon`, `priority` (orders the groups), `description`,
+     * and `group: true` for a panel that is a rail group of its own (Billing)
+     * rather than an extension's pages listed under Extensions.
      *
      * @method registerAdminMenuPanel
      * @param {MenuPanel|String} panelOrTitle MenuPanel instance or title
@@ -280,42 +334,65 @@ export default class MenuService extends Service.extend(Evented) {
      */
     registerAdminMenuPanel(panelOrTitle, items = [], options = {}) {
         const panel = this.#normalizeMenuPanel(panelOrTitle, items, options);
-        this.registry.register('console:admin', 'menu-panel', panel.slug, panel);
-
-        // The PDF states: "Additionally registering menu panels should also register there items."
-        // We assume the items are passed in the panel object or items array.
-        if (panel.items && panel.items.length) {
-            panel.items = panel.items.map((item) => {
-                const menuItem = this.#normalizeMenuItem(item);
-
-                // CRITICAL: Original behavior for panel items:
-                // - slug = panel slug (e.g., 'fleet-ops') ← Used in URL
-                // - view = item slug (e.g., 'navigator-app') ← Used in query param
-                // - section = null (not used for panel items)
-                // Result: /admin/fleet-ops?view=navigator-app
-
-                const itemSlug = menuItem.slug; // Save the original item slug
-                menuItem.slug = panel.slug; // Set slug to panel slug for URL
-                menuItem.view = itemSlug; // Set view to item slug for query param
-                menuItem.section = null; // Panel items don't use section
-
-                // Mark as panel item to prevent duplication in main menu
-                menuItem._isPanelItem = true;
-                menuItem._panelSlug = panel.slug;
-
-                // Register with the item slug as key (for lookup)
-                this.registry.register('console:admin', 'menu-item', itemSlug, menuItem);
-
-                // Trigger event for backward compatibility
-                this.trigger('menuItem.registered', menuItem, 'console:admin');
-
-                // Return the modified menu item so panel.items gets updated
-                return menuItem;
-            });
+        // Nothing rejects a value that is not a panel: it is stored as it came.
+        if (typeof panel !== 'object' || panel === null) {
+            this.registry.register('console:admin', 'menu-panel', undefined, panel);
+            this.trigger('menuPanel.registered', panel, 'console:admin');
+            return;
         }
+
+        const registered = (panel.items ?? []).map((item) => this.#registerAdminPanelItem(panel, item));
+        const existing = panel.slug ? this.registry.getRegistry('console:admin', 'menu-panel').find((candidate) => candidate?.slug === panel.slug) : null;
+
+        const priorityGiven = hasGivenPriority(panelOrTitle, options);
+
+        if (existing) {
+            const kept = (existing.items ?? []).filter((item) => !registered.some((added) => added.view === item.view));
+            const merged = { ...panel, ...definedOnly(existing), items: [...kept, ...registered], _priorityGiven: existing._priorityGiven || priorityGiven };
+            // A panel joined before anything ordered it takes the first order given.
+            if (!existing._priorityGiven && priorityGiven) {
+                merged.priority = panel.priority;
+            }
+            this.registry.register('console:admin', 'menu-panel', panel.slug, merged);
+            this.trigger('menuPanel.registered', merged, 'console:admin');
+            return;
+        }
+
+        panel.items = registered;
+        panel._priorityGiven = priorityGiven;
+        this.registry.register('console:admin', 'menu-panel', panel.slug, panel);
 
         // Trigger event for backward compatibility
         this.trigger('menuPanel.registered', panel, 'console:admin');
+    }
+
+    /**
+     * A panel item is addressed by its panel: /admin/<panel slug>?view=<item slug>.
+     *
+     * @method #registerAdminPanelItem
+     * @private
+     */
+    #registerAdminPanelItem(panel, item) {
+        const menuItem = this.#normalizeMenuItem(item);
+
+        // A panel item's slug is its panel's (the URL segment), its own slug becomes the view
+        // (the query param), and it has no section: /admin/fleet-ops?view=navigator-app.
+        const itemSlug = menuItem.slug;
+        menuItem.slug = panel.slug;
+        menuItem.view = itemSlug;
+        menuItem.section = null;
+
+        // Marked so it is not listed again among the plain admin items.
+        menuItem._isPanelItem = true;
+        menuItem._panelSlug = panel.slug;
+
+        // Keyed by panel and view, so two panels may each have an item with the same slug.
+        this.registry.register('console:admin', 'menu-item', `${panel.slug}:${itemSlug}`, menuItem);
+
+        // Trigger event for backward compatibility
+        this.trigger('menuItem.registered', menuItem, 'console:admin');
+
+        return menuItem;
     }
 
     /**

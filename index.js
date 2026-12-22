@@ -20,6 +20,27 @@ function coverageBabelPlugins() {
     return require('ember-cli-code-coverage').buildBabelPlugin();
 }
 
+/**
+ * Whether the app gets the socket client from another instance of this addon.
+ *
+ * ember-cli makes one instance for every addon and engine that depends on this one, and the
+ * console loads one copy, from its /assets. A copy inside a lazy engine is listed in the
+ * engine's assets and downloaded with it, and never used. An instance further down adds none
+ * either when the app depends on this addon itself: ember-cli caches the public files of an
+ * addon such as fleetops-data once, and would give every engine the app's.
+ */
+function isProvidedElsewhere(addon) {
+    for (let parent = addon.parent; parent; parent = parent.parent) {
+        if (parent.lazyLoading === true || (parent.lazyLoading && parent.lazyLoading.enabled === true)) {
+            return true;
+        }
+    }
+
+    const direct = (addon.project?.addons ?? []).find(({ name }) => name === addon.name);
+
+    return Boolean(direct) && direct !== addon;
+}
+
 module.exports = {
     name: require('./package').name,
 
@@ -58,6 +79,11 @@ module.exports = {
 
     treeForPublic: function () {
         const publicTree = this._super.treeForPublic.apply(this, arguments);
+
+        if (isProvidedElsewhere(this)) {
+            return publicTree;
+        }
+
         const trees = [];
 
         trees.push(

@@ -14,10 +14,43 @@ import config from 'ember-get-config';
 import corslite from '../utils/corslite';
 import getMimeType from '../utils/get-mime-type';
 import download from '../utils/download';
+import fetchWithEarlyResponse from '../utils/early-response';
 import getUserOptions from '../utils/get-user-options';
 import isEmptyObject from '../utils/is-empty-object';
 import isObject from '../utils/is-object';
 import fetch from 'fetch';
+import { debug } from '@ember/debug';
+
+/**
+ * Prefix of the local-cache keys `cachedGet` stores responses under.
+ *
+ * @type {String}
+ */
+export const REQUEST_CACHE_PREFIX = 'request:';
+
+/**
+ * Longest serialized response `cachedGet` writes to localStorage (characters); a larger
+ * one is cached in memory for the session only.
+ *
+ * @type {Number}
+ */
+export const MAX_PERSISTED_RESPONSE_LENGTH = 256 * 1024;
+
+/**
+ * Adds the response's HTTP status to a rejection as a non-enumerable `status`, unless it
+ * has one already.
+ */
+function withResponseStatus(error, status) {
+    if (error && typeof error === 'object' && error.status === undefined) {
+        try {
+            Object.defineProperty(error, 'status', { value: status, enumerable: false, configurable: true, writable: true });
+        } catch (_) {
+            // A frozen payload: rejected without a status.
+        }
+    }
+
+    return error;
+}
 
 /* istanbul ignore if -- runs at import; whichever of adapters/application or services/fetch loads first sets the host, so the other can never enter */
 if (isBlank(config.API.host)) {
@@ -35,6 +68,7 @@ export default class FetchService extends Service {
         this.headers = this.getHeaders();
         this.host = get(config, 'API.host');
         this.namespace = get(config, 'API.namespace');
+        this.#pruneLegacyCache();
     }
 
     /**
@@ -284,13 +318,15 @@ export default class FetchService extends Service {
         const url = options.externalRequest === true ? path : [host, namespace, path].filter(Boolean).join('/');
 
         return new Promise((resolve, reject) => {
-            return fetch(url, {
+            const init = {
                 method,
                 mode: options.mode || 'cors',
                 credentials: options.credentials || this.credentials,
                 headers,
                 ...data,
-            })
+            };
+
+            return fetchWithEarlyResponse(url, init, (...args) => fetch(...args))
                 .then(this.parseJSON)
                 .then((response) => {
                     if (response.ok) {
@@ -311,35 +347,39 @@ export default class FetchService extends Service {
                         return resolve(response.json);
                     }
 
+                    // The HTTP status rides along on whatever is rejected (not enumerable, so a raw
+                    // error payload serializes as before): callers can tell 401 from 5xx.
+                    const fail = (error) => reject(withResponseStatus(error, response.status));
+
                     if (typeof options.onError === 'function') {
                         options.onError(response.json);
                     }
 
                     if (options.rawError) {
-                        return reject(response.json);
+                        return fail(response.json);
                     }
 
                     if (isArray(response.json.errors)) {
                         // Decoded JSON is a plain array, so `firstObject` was
                         // undefined and every such error surfaced as the
                         // literal string "undefined".
-                        return reject(new Error(response.json.errors[0] ?? response.statusText));
+                        return fail(new Error(response.json.errors[0] ?? response.statusText));
                     }
 
                     if (response.json.error && typeof response.json.error === 'string') {
-                        return reject(new Error(response.json.error));
+                        return fail(new Error(response.json.error));
                     }
 
                     // error objects
                     if (response.json.error && isObject(response.json.error)) {
-                        return reject(response.json.error);
+                        return fail(response.json.error);
                     }
 
                     if (response.json.message && typeof response.json.message === 'string') {
-                        return reject(new Error(response.json.message));
+                        return fail(new Error(response.json.message));
                     }
 
-                    return reject(response.json);
+                    return fail(response.json);
                 })
                 .catch(reject);
         });
@@ -369,6 +409,12 @@ export default class FetchService extends Service {
      * Makes a GET request with fetch, but if the fetch is stored in local cache,
      * retrieve from storage to prevent unnecessary netwrok request
      *
+     * Responses are cached per user, organization, path and query (two requests for
+     * the same path with different `columns` are different responses). A response too
+     * large for localStorage (`MAX_PERSISTED_RESPONSE_LENGTH`) is kept in memory for the
+     * session only: the local-cache object is re-written whole on every change, so one
+     * large entry slows every other write and can fill the origin's quota.
+     *
      * @param {String} path
      * @param {Object} query
      * @param {Object} options
@@ -376,65 +422,184 @@ export default class FetchService extends Service {
      * @return {Promise}
      */
     cachedGet(path, query = {}, options = {}) {
-        const pathKey = dasherize(path);
-        const pathKeyVersion = new Date().toISOString();
+        const cacheKey = this.requestCacheKey(path, query, { shared: options.sharedCache === true });
+        const version = new Date().toISOString();
 
         const request = () => {
             delete options.fromCache;
             return this.get(path, query, options).then((response) => {
-                // cache the response
-                this.localCache.set(pathKey, response);
-                this.localCache.set(`${pathKey}-version`, pathKeyVersion);
+                this.#storeCachedResponse(cacheKey, response, version);
 
-                // return response
                 return response;
             });
         };
 
-        // check to see if in storage already
-        if (this.localCache.get(pathKey)) {
-            return new Promise((resolve) => {
-                // get cached data
-                const data = this.localCache.get(pathKey);
-
-                // get the path key version value
-                const version = this.localCache.get(`${pathKey}-version`);
-                const expirationInterval = options.expirationInterval ?? 3;
-                const expirationIntervalUnit = pluralize(options.expirationIntervalUnit ?? 'days');
-
-                // Expire once the whole interval has passed since the cache version. (The
-                // interval's unit component alone would read a month-old cache as 0 days old.)
-                const shouldExpire = isAfter(new Date(), add(parseISO(version), { [expirationIntervalUnit]: expirationInterval }));
-
-                // if the version is older than 3 days clear it
-                if (!version || shouldExpire || options.clearData === true) {
-                    this.flushRequestCache(path);
-                    return request().then(resolve);
-                }
-
-                if (options.normalizeToEmberData) {
-                    return resolve(this.normalizeModel(data, options.normalizeModelType));
-                }
-
-                // return cached response
-                return resolve(data);
-            });
+        const cached = this.#readCachedResponse(cacheKey);
+        if (!cached) {
+            return request();
         }
 
-        // if no cached data request from server
-        return request();
+        const expirationInterval = options.expirationInterval ?? 3;
+        const expirationIntervalUnit = pluralize(options.expirationIntervalUnit ?? 'days');
+
+        // Expire once the whole interval has passed since the cache version. (The
+        // interval's unit component alone would read a month-old cache as 0 days old.)
+        const shouldExpire = !cached.version || isAfter(new Date(), add(parseISO(cached.version), { [expirationIntervalUnit]: expirationInterval }));
+        if (shouldExpire || options.clearData === true) {
+            this.#forgetCachedResponse(cacheKey);
+            return request();
+        }
+
+        if (options.normalizeToEmberData) {
+            return Promise.resolve(this.normalizeModel(cached.data, options.normalizeModelType));
+        }
+
+        return Promise.resolve(cached.data);
     }
 
     /**
-     * Flushes the local cache for a specific path by setting its value and version to undefined.
+     * The cache key `cachedGet` stores a response under: the signed-in user and their
+     * organization, the path, and the query with its keys sorted. A `shared` response (the
+     * `sharedCache` option: the same for everyone, as lookups are) is stored once, unscoped.
+     *
+     * @param {String} path
+     * @param {Object} query
+     * @param {Object} options
+     * @return {String}
+     */
+    requestCacheKey(path, query = {}, { shared = false } = {}) {
+        const userId = shared ? 'shared' : (this.session?.data?.authenticated?.user ?? 'anon');
+        const companyId = shared ? 'all' : (this.currentUser?.companyId ?? 'no-org');
+        const params = !isEmptyObject(query)
+            ? new URLSearchParams(
+                  Object.keys(query)
+                      .sort()
+                      .map((key) => [key, query[key]])
+              ).toString()
+            : '';
+
+        return `${REQUEST_CACHE_PREFIX}${userId}:${companyId}:${dasherize(path)}${params ? '?' + params : ''}`;
+    }
+
+    /**
+     * Flushes every cached response for a path (any query, any user), in memory and in
+     * localStorage.
      *
      * @param {string} path - The path for which the cache should be flushed.
      */
     flushRequestCache(path) {
         const pathKey = dasherize(path);
+        const matches = (key) => {
+            if (!key.startsWith(REQUEST_CACHE_PREFIX)) {
+                return key === pathKey;
+            }
 
-        this.localCache.set(pathKey, undefined);
-        this.localCache.set(`${pathKey}-version`, undefined);
+            // request:<user>:<company>:<path>[?<query>]
+            const rest = key.slice(REQUEST_CACHE_PREFIX.length).split(':').slice(2).join(':');
+            return rest === pathKey || rest.startsWith(`${pathKey}?`);
+        };
+
+        for (const key of [...this.#memoryCache.keys()]) {
+            if (matches(key)) {
+                this.#memoryCache.delete(key);
+            }
+        }
+
+        const stored = Object.keys(this.localCache.get('content') ?? {}).filter((key) => !key.endsWith('-version') && matches(key));
+        stored.forEach((key) => this.#forgetCachedResponse(key));
+    }
+
+    /**
+     * Responses cached this session, by cache key: `{ data, version }`. Holds every response,
+     * including those too large to persist.
+     *
+     * @type {Map<String, Object>}
+     */
+    #memoryCache = new Map();
+    #prunedLegacyCache = false;
+
+    #readCachedResponse(cacheKey) {
+        if (this.#memoryCache.has(cacheKey)) {
+            return this.#memoryCache.get(cacheKey);
+        }
+
+        const data = this.localCache.get(cacheKey);
+        if (data === undefined || data === null) {
+            return null;
+        }
+
+        const cached = { data, version: this.localCache.get(`${cacheKey}-version`) };
+        this.#memoryCache.set(cacheKey, cached);
+
+        return cached;
+    }
+
+    #storeCachedResponse(cacheKey, data, version) {
+        this.#memoryCache.set(cacheKey, { data, version });
+
+        let length;
+        try {
+            length = JSON.stringify(data)?.length ?? 0;
+        } catch (_) {
+            return;
+        }
+
+        if (length > MAX_PERSISTED_RESPONSE_LENGTH) {
+            debug(`[fetch] Not persisting the ${cacheKey} response (${length} characters): it is cached for this session only.`);
+            return;
+        }
+
+        try {
+            this.localCache.setProperties({ [cacheKey]: data, [`${cacheKey}-version`]: version });
+        } catch (error) {
+            // Storage full: drop the entry again, or the in-memory copy ember-local-storage
+            // keeps would make every later local-cache write fail too.
+            debug(`[fetch] Could not persist the ${cacheKey} response: ${error.message}`);
+            this.#forgetCachedResponse(cacheKey, { memory: false });
+        }
+    }
+
+    #forgetCachedResponse(cacheKey, { memory = true } = {}) {
+        if (memory) {
+            this.#memoryCache.delete(cacheKey);
+        }
+
+        try {
+            this.localCache.setProperties({ [cacheKey]: undefined, [`${cacheKey}-version`]: undefined });
+        } catch (error) {
+            debug(`[fetch] Could not remove the ${cacheKey} response: ${error.message}`);
+        }
+    }
+
+    /**
+     * Removes responses cached before keys carried the user, organization and query
+     * (`lookup/countries`, ~5 MB with its unused `flag` column): nothing reads them now.
+     * Runs once, when the service starts.
+     */
+    #pruneLegacyCache() {
+        if (this.#prunedLegacyCache) {
+            return;
+        }
+        this.#prunedLegacyCache = true;
+
+        const content = this.localCache.get('content') ?? {};
+        // Legacy keys were the bare dasherized path; app-cache keys carry `user:company:`.
+        const legacy = Object.keys(content).filter((key) => !key.includes(':') && key.endsWith('-version') && content[key.slice(0, -'-version'.length)] !== undefined);
+        if (legacy.length === 0) {
+            return;
+        }
+
+        const removals = {};
+        for (const versionKey of legacy) {
+            removals[versionKey] = undefined;
+            removals[versionKey.slice(0, -'-version'.length)] = undefined;
+        }
+
+        try {
+            this.localCache.setProperties(removals);
+        } catch (error) {
+            debug(`[fetch] Could not prune legacy request cache: ${error.message}`);
+        }
     }
 
     /**

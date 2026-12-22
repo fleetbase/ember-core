@@ -43,16 +43,24 @@ export default class LanguageService extends Service {
 
     @action changeLocale(selectedLocale) {
         this.currentLocale = selectedLocale;
-        this.intl.setLocale(selectedLocale);
+
+        // The console downloads a language when it is chosen. `false` means it could not: it
+        // stays in the language it was in, and its intl service offers to try again.
+        this.intl.setLocale(selectedLocale)?.then?.((switched) => {
+            if (switched === false) {
+                this.currentLocale = this.intl.primaryLocale;
+            }
+        });
         this.saveUserLocale.perform(selectedLocale);
     }
 
     @task *loadAvailableCountries() {
         try {
+            // No `flag`: nothing reads it, and its SVG markup made the response ~5 MB.
             this.countries = yield this.fetch.get(
                 'lookup/countries',
-                { columns: ['name', 'cca2', 'flag', 'emoji', 'languages'] },
-                { fromCache: true, expirationInterval: 1, expirationIntervalUnit: 'week' }
+                { columns: ['name', 'cca2', 'emoji', 'languages'] },
+                { fromCache: true, sharedCache: true, expirationInterval: 1, expirationIntervalUnit: 'week' }
             );
             this.availableLocales = this._createAvailableLocaleMap();
         } catch (error) {

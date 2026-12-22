@@ -39,6 +39,14 @@ module('Unit | Service | chat (open channels)', function (hooks) {
         this.service.trigger = (name, record) => this.events.push({ name, id: record?.id });
     });
 
+    test('an unread count is pushed as the server’s, for that channel alone', function (assert) {
+        const pushed = [];
+        this.service.store.push = (payload) => pushed.push(payload);
+        this.service.setUnreadCount(channel('a'), 3);
+
+        assert.deepEqual(pushed, [{ data: { type: 'chat-channel', id: 'a', attributes: { unread_count: 3 } } }]);
+    });
+
     test('it starts with no open channels', function (assert) {
         assert.deepEqual(this.service.openChannels, []);
     });

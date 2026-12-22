@@ -28,10 +28,17 @@ export const services = [
     'universe/widget-service',
     'universe/resource-view-service',
     'universe/extension-manager',
+    'dock',
+    'context-bar',
+    'backdrop',
+    'workspace',
+    'console-lock',
+    'shell',
     'events',
     'intl',
     'abilities',
     'language',
+    'sandbox',
 ];
 
 export default services;

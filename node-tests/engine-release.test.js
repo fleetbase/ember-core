@@ -335,3 +335,13 @@ test('build-engine-release extracts from an existing dist', () => {
     assert.match(result.stdout, /extension: standalone/);
     assert.ok(fs.existsSync(path.join(fixture.outDir, ENGINE, 'manifest.json')));
 });
+
+test('a module the console downloads on use counts as one it has', () => {
+    const fixture = makeFixture();
+    const html = path.join(fixture.distDir, 'index.html');
+    write(fixture.distDir, 'assets/on-use.js', 'define("_eai_dyn_chart.js/auto", [], function () {});');
+    fs.writeFileSync(html, fs.readFileSync(html, 'utf8').replace('</body>', '<script src="/assets/on-use.js"></script></body>'));
+
+    const { modules } = buildHostModules(fixture.distDir, { consoleDir: fixture.consoleDir });
+    assert.ok(modules.includes('chart.js/auto'));
+});

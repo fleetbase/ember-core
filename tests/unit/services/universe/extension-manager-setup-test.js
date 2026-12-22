@@ -220,6 +220,43 @@ module('Unit | Service | universe/extension-manager (loading and setup)', functi
             this.application.extensions = [{ name: '@fleetbase/fleetops-engine' }];
         });
 
+        test('an extension that fails is listed as unavailable, and the rest still set up', async function (assert) {
+            const original = console.error;
+            console.error = () => {};
+            this.service.bootState.unavailableExtensions = [];
+            let isSetUp = false;
+            this.loaders = {
+                '@acme/broken-engine': async () => ({ default: { setupExtension: () => Promise.reject(new Error('broken')) } }),
+                '@acme/fine-engine': async () => ({ default: { setupExtension: () => (isSetUp = true) } }),
+            };
+            this.application.extensions = [{ name: '@acme/broken-engine' }, { name: '@acme/fine-engine' }];
+
+            try {
+                await this.service.setupExtensions(this.appInstance, this.universeStub);
+            } finally {
+                console.error = original;
+            }
+
+            assert.deepEqual(this.service.unavailableExtensions, [{ name: '@acme/broken-engine', label: 'Broken', reason: 'failed' }]);
+            assert.true(isSetUp);
+        });
+
+        test('the start screen can go on without an extension that hangs', async function (assert) {
+            this.service.bootState.unavailableExtensions = [];
+            let isSetUp = false;
+            this.loaders = {
+                '@acme/slow-engine': async () => ({ default: { setupExtension: () => new Promise(() => {}) } }),
+                '@acme/fine-engine': async () => ({ default: { setupExtension: () => (isSetUp = true) } }),
+            };
+            this.application.extensions = [{ name: '@acme/slow-engine' }, { name: '@acme/fine-engine' }];
+            setTimeout(() => window.dispatchEvent(new CustomEvent('fleetbase:boot-skip')), 50);
+
+            await this.service.setupExtensions(this.appInstance, this.universeStub);
+
+            assert.deepEqual(this.service.unavailableExtensions, [{ name: '@acme/slow-engine', label: 'Slow', reason: 'skipped' }]);
+            assert.true(isSetUp);
+        });
+
         test('every extension is registered before any is set up', async function (assert) {
             const seen = [];
             this.application.extensions = [{ name: '@fleetbase/a-engine' }, { name: '@fleetbase/b-engine' }];

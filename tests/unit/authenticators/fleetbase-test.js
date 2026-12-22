@@ -1,7 +1,7 @@
 import { module, test } from 'qunit';
 import { setupTest } from 'dummy/tests/helpers';
 import Service from '@ember/service';
-import FleetbaseAuthenticator, { AuthenticationError } from '@fleetbase/ember-core/authenticators/fleetbase';
+import FleetbaseAuthenticator, { AuthenticationError, RESTORE_RETRY_DELAYS } from '@fleetbase/ember-core/authenticators/fleetbase';
 
 /**
  * The authenticator is delegation over the `fetch` service: it decides which
@@ -16,6 +16,8 @@ module('Unit | Authenticator | fleetbase', function (hooks) {
         this.posts = [];
         this.getResponse = {};
         this.postResponse = {};
+        // Errors the next gets reject with, in order; a get past them resolves with getResponse.
+        this.getErrors = [];
         const testContext = this;
 
         this.owner.register(
@@ -23,6 +25,9 @@ module('Unit | Authenticator | fleetbase', function (hooks) {
             class extends Service {
                 get(path, query, options) {
                     testContext.gets.push({ path, query, options });
+                    if (testContext.getErrors.length) {
+                        return Promise.reject(testContext.getErrors.shift());
+                    }
                     return Promise.resolve(testContext.getResponse);
                 }
                 post(path, body, options) {
@@ -78,6 +83,95 @@ module('Unit | Authenticator | fleetbase', function (hooks) {
             this.getResponse = { restore: null };
 
             assert.deepEqual(await this.authenticator.restore({ token: 'abc123' }), { restore: null }, 'a missing flag is not a failure');
+        });
+
+        module('when the server cannot answer', function (hooks) {
+            // The real delays add up to ~13 s; the retry schedule is what is under test, not the clock.
+            hooks.beforeEach(function () {
+                this.delays = [...RESTORE_RETRY_DELAYS];
+                RESTORE_RETRY_DELAYS.fill(0);
+            });
+
+            hooks.afterEach(function () {
+                RESTORE_RETRY_DELAYS.splice(0, RESTORE_RETRY_DELAYS.length, ...this.delays);
+            });
+
+            function withStatus(status, message = `HTTP ${status}`) {
+                const error = new Error(message);
+                error.status = status;
+                return error;
+            }
+
+            test('it waits about 13 seconds in all, backing off', function (assert) {
+                assert.deepEqual(this.delays, [1000, 2000, 4000, 6000]);
+            });
+
+            test('a 401 signs out at once', async function (assert) {
+                this.getErrors = [withStatus(401, 'Unauthenticated')];
+
+                await assert.rejects(this.authenticator.restore({ token: 'abc123' }), /Unauthenticated/);
+                assert.strictEqual(this.gets.length, 1, 'no retry');
+            });
+
+            test('a 403 signs out at once', async function (assert) {
+                this.getErrors = [withStatus(403, 'Forbidden')];
+
+                await assert.rejects(this.authenticator.restore({ token: 'abc123' }), /Forbidden/);
+                assert.strictEqual(this.gets.length, 1);
+            });
+
+            test('a status given as a string still counts', async function (assert) {
+                this.getErrors = [withStatus('401', 'Unauthenticated')];
+
+                await assert.rejects(this.authenticator.restore({ token: 'abc123' }), /Unauthenticated/);
+                assert.strictEqual(this.gets.length, 1);
+            });
+
+            test('a 5xx is retried and the answer that follows is used', async function (assert) {
+                this.getErrors = [withStatus(503), withStatus(502)];
+                this.getResponse = { token: 'renewed', restore: true };
+
+                assert.deepEqual(await this.authenticator.restore({ token: 'abc123' }), { token: 'renewed', restore: true });
+                assert.strictEqual(this.gets.length, 3);
+            });
+
+            test('a network failure is retried', async function (assert) {
+                this.getErrors = [new TypeError('Failed to fetch')];
+                this.getResponse = { restore: true };
+
+                assert.deepEqual(await this.authenticator.restore({ token: 'abc123' }), { restore: true });
+                assert.strictEqual(this.gets.length, 2);
+            });
+
+            test('restore false after a retry still signs out', async function (assert) {
+                this.getErrors = [withStatus(500)];
+                this.getResponse = { restore: false, error: 'Session expired' };
+
+                await assert.rejects(this.authenticator.restore({ token: 'abc123' }), (error) => error instanceof AuthenticationError && error.message === 'Session expired');
+                assert.strictEqual(this.gets.length, 2);
+            });
+
+            test('a 401 after retries signs out', async function (assert) {
+                this.getErrors = [withStatus(500), withStatus(429), withStatus(401, 'Unauthenticated')];
+
+                await assert.rejects(this.authenticator.restore({ token: 'abc123' }), /Unauthenticated/);
+                assert.strictEqual(this.gets.length, 3);
+            });
+
+            test('a server still unreachable after every retry keeps the stored session', async function (assert) {
+                const data = { token: 'abc123', user: 'user-1' };
+                this.getErrors = [withStatus(500), withStatus(500), new TypeError('Failed to fetch'), withStatus(504), withStatus(503), withStatus(500)];
+
+                assert.strictEqual(await this.authenticator.restore(data), data, 'resolves with the stored session data');
+                assert.strictEqual(this.gets.length, RESTORE_RETRY_DELAYS.length + 1, 'the first try and one per delay');
+            });
+
+            test('an error with no message is still retried, then the session kept', async function (assert) {
+                const data = { token: 'abc123' };
+                this.getErrors = [undefined, null, {}, 'down', {}];
+
+                assert.strictEqual(await this.authenticator.restore(data), data);
+            });
         });
     });
 

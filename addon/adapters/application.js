@@ -10,6 +10,7 @@ import { dasherize } from '@ember/string';
 import { pluralize } from 'ember-inflector';
 import { decompress as decompressJson } from 'compress-json';
 import getUserOptions from '../utils/get-user-options';
+import fetchWithEarlyResponse from '../utils/early-response';
 import config from 'ember-get-config';
 
 /* istanbul ignore if -- runs at import; whichever of adapters/application or services/fetch loads first sets the host, so the other can never enter */
@@ -147,6 +148,17 @@ export default class ApplicationAdapter extends RESTAdapter {
     }
 
     /**
+     * Ember Data's own request, or the answer the console's page already asked for while its
+     * scripts were downloading (utils/early-response).
+     *
+     * @param {Object} options
+     * @return {Promise<Response>}
+     */
+    _fetchRequest(options) {
+        return fetchWithEarlyResponse(options.url, options, () => super._fetchRequest(options));
+    }
+
+    /**
      * Dasherize the path for type
      *
      * @param {Object} type
@@ -171,7 +183,10 @@ export default class ApplicationAdapter extends RESTAdapter {
         if (this.isErrorResponse(status, decompressedPayload)) {
             const errors = this.getResponseErrors(decompressedPayload);
             const errorMessage = this.getErrorMessage(errors);
-            return new AdapterError(errors, errorMessage);
+            const error = new AdapterError(errors, errorMessage);
+            // The HTTP status, so a caller can tell a rejected session (401) from an unreachable server (5xx).
+            error.status = status;
+            return error;
         }
 
         return super.handleResponse(status, headers, decompressedPayload, requestData);

@@ -104,6 +104,108 @@ export default {
 };
 ```
 
+### Canvas shell: dock metadata, context bar and search
+
+The canvas shell reads three extension points. All are optional; extensions that use none of them keep working.
+
+**Dock metadata.** `registerHeaderMenuItem` takes five more options. Each is also a `MenuItem` builder
+(`withColor`, `withStatus`, `withBadge`, `withShortcut`, `inGroup`) and is returned by `universe.headerMenuItems`:
+
+```js
+universe.registerHeaderMenuItem('Acme', 'console.acme', {
+    icon: 'rocket',
+    color: '#7c3aed', // dock tile colour
+    status: { tone: 'warn', text: '2 jobs failing' }, // tone: 'warn' | 'error' | 'info'; a plain string means info
+    badge: 3, // count or short text
+    shortcut: 'g a', // keyboard shortcut (not the `shortcuts` sub-links)
+    group: 'operations', // dock group
+});
+```
+
+The `dock` service turns header items into the user's dock: `items`, `hiddenItems`, `reorder(ids)`, `hide(id)`,
+`show(id)` and `lockedIds`. Admins set per-role defaults with `roleDefaults(roleId)` and
+`setRoleDefaults(roleId, { order, locked })` (`canManageRoles` says whether the user may); locked items cannot be hidden.
+
+**Context bar.** Routes and controllers set the crumbs and chips shown above the page. They reset on the next route
+change unless the new route sets them; with no crumbs set, they are built from the route tree and menu-item titles.
+
+```js
+export default class OrderDetailsRoute extends Route {
+    @service contextBar;
+
+    setupController(controller, order) {
+        super.setupController(...arguments);
+        this.contextBar.setCrumbs([{ label: 'Orders', route: 'console.fleet-ops.operations.orders' }, { label: order.public_id }]);
+        this.contextBar.setChips([{ label: order.status, tone: 'info' }]); // tone: 'info' | 'warn' | 'ok' | 'menu'
+    }
+}
+```
+
+Crumbs are `{ label, route?, models?, query?, menu?, split? }`. `contextBar.clear()` drops both.
+
+**Search providers.** Add results to the command palette (⌘K). `search(query)` returns, or resolves to, an array of
+`{ id, title, subtitle?, group?, route?, models?, action? }`; results without a `group` are grouped under the provider's
+label, and registering an id again replaces that provider.
+
+```js
+universe.registerSearchProvider({
+    id: 'acme:jobs',
+    label: 'Acme jobs',
+    icon: 'rocket',
+    async search(query) {
+        const jobs = await fetch.get('acme/jobs', { query, limit: 5 });
+        return jobs.map((job) => ({ id: job.id, title: job.name, subtitle: job.status, route: 'console.acme.jobs.details', models: [job.id] }));
+    },
+});
+
+universe.getSearchProviders(); // [{ id, label, icon, search(query) }]
+```
+
+### Canvas shell: backdrops
+
+A backdrop is a component rendered once under all console content, such as a live map. It stays mounted across routes,
+so routes put their layers on it instead of mounting their own map. Routes with no backdrop show the dot-grid canvas.
+
+```js
+universe.registerBackdrop('fleet-ops:live-map', LiveMapBackdrop, {
+    routes: ['console.fleet-ops'], // route-name prefixes; children match too
+    priority: 0, // higher wins when several match; ties go to the longest prefix, then the first registered
+    keepAlive: true, // stay mounted (hidden) after leaving its routes
+});
+
+universe.getBackdrops(); // [{ name, component, routes, priority, keepAlive }]
+```
+
+The `backdrop` service tells the shell what to render and holds each owner's layers:
+
+- `active` is the registration for the current route, or `null` for the dot-grid canvas. `isActive(name)` checks one.
+- `mounted` lists the backdrops to render: the active one plus every `keepAlive` backdrop activated this session, in
+  registration order. Render all of them and hide the inactive ones; never destroy them.
+- `request(owner, { layers, fitBounds, focus, mode })` puts an owner's layers on the backdrop and returns a handle
+  `{ owner, layers, isReleased, update(options), release() }`. Requesting again for the same owner replaces its entry.
+- `release(owner)` takes that owner's layers off. Owners never touch each other's entries. An entry is also released
+  when the route it was requested from is left (a route owner's own route, the route being entered during a
+  transition, else the current route; pass `route` to choose), and when the owner is destroyed.
+- `state` is what the backdrop component renders: `{ layers: [{ owner, layers }], fitBounds, focus, mode }`. Each of
+  `fitBounds`, `focus` and `mode` comes from the newest request that set it.
+- The backdrop component calls `setInstance(map)` once its map loads (and `setInstance(null)` on teardown). `instance`
+  and `isReady` describe the active backdrop. `onReady((instance, state) => …)` runs at once if ready, else when it
+  becomes ready, and returns a cancel function.
+
+```js
+export default class OrdersIndexRoute extends Route {
+    @service backdrop;
+
+    setupController(controller, orders) {
+        super.setupController(...arguments);
+        // Released automatically when this route is left.
+        this.backdrop.request(this, { layers: [{ type: 'orders', records: orders }], fitBounds: 'layers', mode: 'live' });
+    }
+}
+```
+
+Layer objects are opaque to the service; the backdrop component decides what they mean for the map provider in use.
+
 ### Using the services
 
 Every service is injected the usual way:
@@ -182,6 +284,8 @@ export default class OrdersController extends Controller {
 | `app-cache` | Persistent client-side cache |
 | `url-search-params` | Reading and writing the URL's query string |
 | `custom-fields-registry` | Custom fields attached to any model |
+| `dock` | The canvas shell's dock: order, hidden and locked items, per-role defaults |
+| `context-bar` | The canvas shell's breadcrumbs and status chips |
 
 </details>
 

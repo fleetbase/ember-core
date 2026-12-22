@@ -91,6 +91,19 @@ module('Unit | Service | loader', function (hooks) {
         assert.strictEqual(this.container.querySelectorAll('.overloader').length, 0);
     });
 
+    test('on the canvas showOnInitialTransition draws no overlay, and still records the route', function (assert) {
+        const canvas = document.createElement('div');
+        canvas.className = 'fb-canvas';
+        document.body.appendChild(canvas);
+        try {
+            this.service.showOnInitialTransition(fakeTransition(), this.container);
+            assert.strictEqual(document.querySelectorAll('.overloader').length, 0, 'the window shows its own loading');
+            assert.deepEqual(this.service.routesLoaded, ['console.orders']);
+        } finally {
+            canvas.remove();
+        }
+    });
+
     test('showOnInitialTransition does not stack loaders', function (assert) {
         this.service.showLoader(this.container);
 

@@ -72,6 +72,13 @@ export default class ChatService extends Service.extend(Evented) {
         return [];
     }
 
+    /** How many of a channel's messages are unread, as the server counts them: not an edit to save. */
+    setUnreadCount(chatChannelRecord, count) {
+        this.store.push({
+            data: { type: 'chat-channel', id: chatChannelRecord.id, attributes: { unread_count: count } },
+        });
+    }
+
     getOpenChannels() {
         return this.openChannels;
     }

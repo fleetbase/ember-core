@@ -4,6 +4,44 @@ import { inject as service } from '@ember/service';
 import { later } from '@ember/runloop';
 import { debug } from '@ember/debug';
 import getWithDefault from '../utils/get-with-default';
+import bootReport, { waitToRetry } from '../utils/boot-report';
+
+/**
+ * Milliseconds between attempts to load the signed-in user while the server cannot be
+ * reached; the last delay repeats until it answers.
+ *
+ * @type {Number[]}
+ */
+export const USER_RETRY_DELAYS = [1000, 2000, 4000, 8000, 15000];
+
+/** Shown on the startup loader while the server cannot be reached. */
+export const RECONNECTING_MESSAGE = 'Can’t reach the server · retrying…';
+
+/**
+ * Whether a failed request means the server could not answer (network failure, timeout,
+ * 5xx while it restarts, 429), not that it rejected the request.
+ *
+ * @param {*} error
+ * @return {Boolean}
+ */
+export function isServerUnreachable(error) {
+    if (!error) {
+        return false;
+    }
+
+    const status = Number(error.status ?? error.errors?.[0]?.status);
+    if (status >= 500 || status === 429 || status === 408) {
+        return true;
+    }
+
+    if (error.code === 'AbortError' || error.code === 'TimeoutError') {
+        return true;
+    }
+
+    // fetch's own network failure: "Failed to fetch" (Chrome), "Load failed" (Safari),
+    // "NetworkError when attempting to fetch resource." (Firefox).
+    return error instanceof TypeError && /fetch|network|load failed/i.test(error.message ?? '');
+}
 
 /**
  * SessionService
@@ -193,18 +231,66 @@ export default class SessionService extends SimpleAuthSessionService {
             throw error;
         };
 
+        // A server that cannot answer (an API restart, a slow deploy) is waited for, with the
+        // startup loader saying so, instead of signing out: only a rejection signs out. Nothing
+        // under the console renders meanwhile, as this hook has not resolved.
         let user;
-        try {
-            user = await this.currentUser.promiseUser();
-        } catch (error) {
-            return fail(error);
+        for (let attempt = 0; ; attempt++) {
+            try {
+                user = await this.currentUser.promiseUser();
+                break;
+            } catch (error) {
+                if (!isServerUnreachable(error) || transition?.isAborted || !this.isAuthenticated) {
+                    this.#hideReconnecting();
+                    return fail(error);
+                }
+
+                debug(`[session] Server unreachable while loading the user (${error.message}); retrying.`);
+                this.#showReconnecting();
+                await waitToRetry(USER_RETRY_DELAYS[Math.min(attempt, USER_RETRY_DELAYS.length - 1)]);
+            }
         }
+
+        this.#hideReconnecting();
+        bootReport('workspace');
 
         if (!user) {
             return fail(new Error('Session authentication failed...'));
         }
 
         return user;
+    }
+
+    #reconnecting = null;
+
+    /**
+     * Says on the startup loader (or, once that is gone, the session loader overlay) that
+     * the server cannot be reached.
+     */
+    #showReconnecting() {
+        if (this.#reconnecting) {
+            return;
+        }
+
+        const message = document.querySelector('#boot-loader .loading-message');
+        if (message) {
+            this.#reconnecting = { message, text: message.textContent };
+            message.textContent = RECONNECTING_MESSAGE;
+            return;
+        }
+
+        this.#reconnecting = { loader: this.showLoader(RECONNECTING_MESSAGE) };
+    }
+
+    #hideReconnecting() {
+        const reconnecting = this.#reconnecting;
+        this.#reconnecting = null;
+
+        if (reconnecting?.message) {
+            reconnecting.message.textContent = reconnecting.text;
+        }
+
+        reconnecting?.loader?.remove();
     }
 
     /**
@@ -244,16 +330,21 @@ export default class SessionService extends SimpleAuthSessionService {
         const loaderNode = this.showLoader(loadingMessage);
         this.isLoaderNodeOpen = true;
 
-        return this.session.invalidate().then(() => {
-            later(
-                this,
-                () => {
-                    document.body.removeChild(loaderNode);
-                    this.isLoaderNodeOpen = false;
-                },
-                600
-            );
-        });
+        const removeLoader = () => {
+            loaderNode.remove();
+            this.isLoaderNodeOpen = false;
+        };
+
+        return this.session.invalidate().then(
+            () => {
+                later(this, removeLoader, 600);
+            },
+            (error) => {
+                // Still signed in: give the page back.
+                removeLoader();
+                throw error;
+            }
+        );
     }
 
     /**
