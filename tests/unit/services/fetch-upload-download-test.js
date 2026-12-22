@@ -246,6 +246,18 @@ module('Unit | Service | fetch (upload and download)', function (hooks) {
             assert.ok(options.mimeType, 'something was derived from the name');
         });
 
+        test('HTTP failures reject before reading a blob or changing download options', async function (assert) {
+            for (const status of [401, 500]) {
+                const options = {};
+                const response = new Response('Download failed', { status });
+                this.fetchModule.fetch = () => Promise.resolve(response);
+
+                await assert.rejects(this.service.download('orders/export', {}, options), (error) => error.status === status && error.message.includes(String(status)));
+                assert.false(response.bodyUsed, 'no file was read');
+                assert.deepEqual(options, {});
+            }
+        });
+
         test('a failed request rejects', async function (assert) {
             this.fetchModule.fetch = () => Promise.reject(new Error('network down'));
 
