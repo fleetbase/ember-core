@@ -260,9 +260,13 @@ class PanelsStub extends Service {
 class StoreStub extends Service {
     asked = [];
     answer = undefined;
+    error = null;
 
     query(modelName, params) {
         this.asked.push([modelName, params]);
+        if (this.error) {
+            return Promise.reject(this.error);
+        }
         if (this.answer !== undefined) {
             return Promise.resolve(this.answer);
         }
@@ -2311,9 +2315,13 @@ module('Unit | Service | workspace', function (hooks) {
             const real = window.localStorage;
             const descriptor = Object.getOwnPropertyDescriptor(window, 'localStorage');
             const writes = (this.writes = []);
+            this.failWrites = false;
             const recording = {
                 getItem: (key) => real.getItem(key),
                 setItem: (key, value) => {
+                    if (this.failWrites && key.startsWith(CACHE_STORAGE_PREFIX)) {
+                        throw new Error('QuotaExceededError');
+                    }
                     if (key.startsWith(CACHE_STORAGE_PREFIX)) {
                         writes.push(key);
                     }
@@ -2439,6 +2447,233 @@ module('Unit | Service | workspace', function (hooks) {
             } finally {
                 restore();
             }
+        });
+    });
+
+    module('local cache writes that fail', function (hooks) {
+        hooks.beforeEach(function () {
+            const real = window.localStorage;
+            const descriptor = Object.getOwnPropertyDescriptor(window, 'localStorage');
+            const failing = {
+                getItem: (key) => real.getItem(key),
+                setItem: (key, value) => {
+                    if (key.startsWith(CACHE_STORAGE_PREFIX)) {
+                        throw new Error('QuotaExceededError');
+                    }
+                    return real.setItem(key, value);
+                },
+                removeItem: (key) => real.removeItem(key),
+                clear: () => real.clear(),
+            };
+            Object.defineProperty(window, 'localStorage', { configurable: true, get: () => failing });
+            this.restoreStorage = () => Object.defineProperty(window, 'localStorage', descriptor);
+        });
+
+        hooks.afterEach(function () {
+            this.restoreStorage();
+        });
+
+        test('a full local storage keeps the tabs and still syncs them to the server', async function (assert) {
+            const service = await this.boot();
+            const tab = service.openTab('/iam', { background: true });
+
+            service.flushCache();
+            await settled();
+
+            assert.true(service.tabs.includes(tab), 'the tab stays open');
+            assert.strictEqual(window.localStorage.getItem(STORAGE_KEY), null, 'nothing was written');
+            assert.ok(this.fetch.calls.length > 0, 'the server copy is still written');
+        });
+
+        test('a legacy copy that cannot be moved is still used, and removed from the app cache', async function (assert) {
+            this.cache.set(CACHE_KEY, { workspaces: [{ id: 'w1', name: 'Legacy', isDefault: true, activeTabId: 'a', tabs: [tabJSON('a', '/fleet-ops')] }] });
+            this.fetch.getError = new Error('offline');
+
+            const service = await this.boot();
+
+            assert.strictEqual(service.activeWorkspace.name, 'Legacy');
+            assert.strictEqual(this.cache.get(CACHE_KEY), null);
+            assert.strictEqual(window.localStorage.getItem(STORAGE_KEY), null);
+        });
+    });
+
+    module('the rest of the workspace', function () {
+        test('a tab with no service is not a home tab', function (assert) {
+            assert.false(new WorkspaceTab({ url: '/fleet-ops', pinned: true }).isHome);
+        });
+
+        test('before any page arrives, the tab on screen is the active one', function (assert) {
+            const service = this.owner.lookup('service:workspace');
+            assert.strictEqual(service.shownTabId, null);
+            assert.strictEqual(service.shownTab, service.activeTab);
+        });
+
+        test('a home route the router cannot give a URL for has no home URL', async function (assert) {
+            const service = await this.boot();
+            service.registerHome('console.fleet-ops');
+            this.router.urlFor = () => undefined;
+
+            assert.strictEqual(service.homeUrl, null);
+        });
+
+        test('a home location without a query is the home page', async function (assert) {
+            const service = await this.boot();
+            service.registerHome('console.fleet-ops', { query: { layout: 'map' } });
+
+            assert.true(service.isHomeLocation({ route: 'console.fleet-ops' }));
+        });
+
+        test('a pinned first tab with no page is not taken for the home tab', async function (assert) {
+            const blank = tabJSON('x', null, { route: null, pinned: true });
+            const iam = tabJSON('a', '/iam', { route: 'console.iam.index' });
+            this.fetch.getResponse = [serverWorkspace('w1', 'Main', [blank, iam], { is_default: true, is_active: true, active_tab_id: 'a' })];
+            const service = await this.boot();
+            assert.strictEqual(service.tabs[0].id, 'x');
+
+            service.registerHome('console.fleet-ops');
+
+            const [home] = service.tabs;
+            assert.notStrictEqual(home.id, 'x', 'another tab became home');
+            assert.strictEqual(home.url, '/fleet-ops');
+            assert.true(home.isHome);
+            assert.false(service.getTab('x').isHome, 'the blank tab is kept, not home');
+        });
+
+        test('a record window that cannot open is nothing', async function (assert) {
+            const service = await this.boot();
+            assert.strictEqual(service.openRecordWindow(null), null);
+        });
+
+        test('a record window with no list open docks by going to the record', async function (assert) {
+            this.router.routes['/fleet-ops/management/drivers/d1'] = { name: 'console.fleet-ops.management.drivers.index.details.index', params: { public_id: 'd1' } };
+            const service = await this.boot();
+            this.go('/iam');
+            const iam = service.activeTab;
+
+            const tab = service.openRecordWindow('/fleet-ops/management/drivers/d1');
+            assert.deepEqual(tab.window, { zone: 'right-third', minimized: false, record: true }, 'snapped to the right third by default');
+
+            assert.true(service.dockRecordWindow(tab.id));
+            assert.notOk(service.getTab(tab.id), 'the record window closes');
+            assert.deepEqual(this.router.transitions.slice(-1), ['/fleet-ops/management/drivers/d1'], 'it goes to the record');
+            assert.strictEqual(service.activeTab, iam, 'in the tab the focus landed on');
+            assert.strictEqual(iam.url, '/fleet-ops/management/drivers/d1');
+        });
+
+        test('a split rewrite that is not a function unregisters as nothing', async function (assert) {
+            const service = await this.boot();
+            const unregister = service.registerSplitUrl('nope');
+            assert.strictEqual(unregister(), undefined);
+        });
+
+        test('updateSplit with no changes leaves the split as it is', async function (assert) {
+            const service = await this.boot();
+            service.openSplit('/iam');
+            const split = service.activeTab.split;
+
+            assert.strictEqual(service.updateSplit(), split);
+        });
+
+        test('a record opened with a tab that has no route open beside it gets a window of its own', async function (assert) {
+            const RECORD = 'console.fleet-ops.management.drivers.index.details.index';
+            this.router.currentRouteName = RECORD;
+            this.router.currentURL = '/fleet-ops/management/drivers/d1';
+            this.router.currentRoute = routeInfo(RECORD, { public_id: 'd1' });
+            const blank = tabJSON('x', '/somewhere', { route: null });
+            this.fetch.getResponse = [serverWorkspace('w1', 'Main', [tabJSON('a', '/iam', { route: 'console.iam.index' }), blank], { is_default: true, is_active: true })];
+
+            const service = await this.boot();
+
+            assert.strictEqual(service.tabs.length, 3, 'neither tab is its list');
+            assert.strictEqual(service.activeTab.url, '/fleet-ops/management/drivers/d1');
+            assert.deepEqual(service.activeTab.window, { zone: 'left-half', minimized: false });
+        });
+
+        test('a store without query is left alone', async function (assert) {
+            this.owner.unregister('service:store');
+            this.owner.register('service:store', class extends Service {});
+
+            const service = await this.boot();
+            assert.ok(service.activeTab, 'the workspace restores');
+            assert.strictEqual(this.owner.lookup('service:store').query, undefined, 'nothing installed');
+        });
+
+        test('a kept query whose refresh fails is still shown', async function (assert) {
+            const service = await this.boot();
+            const home = service.activeTab;
+            const iam = service.openTab('/iam');
+            let refreshes = 0;
+            this.store.answer = {
+                update: () => {
+                    refreshes++;
+                    return Promise.reject(new Error('offline'));
+                },
+            };
+            const first = await this.store.query('driver', {});
+            await settled();
+
+            service.focusTab(home.id);
+            delete this.router.routes['/iam'];
+            service.focusTab(iam.id);
+
+            assert.strictEqual(await this.store.query('driver', {}), first, 'the kept records');
+            await settled();
+            assert.strictEqual(refreshes, 1, 'refreshed, and the failure swallowed');
+        });
+
+        test('a query that fails is not kept, and fails as before', async function (assert) {
+            await this.boot();
+            this.store.error = new Error('offline');
+            await assert.rejects(this.store.query('driver', {}), /offline/);
+            await settled();
+
+            this.store.error = null;
+            assert.ok(await this.store.query('driver', {}), 'asked again');
+            assert.strictEqual(this.store.asked.length, 2);
+        });
+
+        test('closing a tab forgets only its own kept queries', async function (assert) {
+            const service = await this.boot();
+            const home = service.activeTab;
+            const kept = await this.store.query('vehicle', {});
+            const iam = service.openTab('/iam');
+            await this.store.query('driver', {});
+            await settled();
+
+            service.closeTab(iam.id);
+            service.openTab('/storefront');
+            const target = this.router.routes['/fleet-ops'];
+            delete this.router.routes['/fleet-ops'];
+            service.focusTab(home.id);
+
+            assert.strictEqual(await this.store.query('vehicle', {}), kept, "the home tab's records are still kept");
+            this.router.routes['/fleet-ops'] = target;
+        });
+
+        test('a switch that fails after another tab was chosen leaves the newer switch alone', async function (assert) {
+            const service = await this.boot();
+            const iam = service.openTab('/iam', { background: true });
+            const store = service.openTab('/storefront', { background: true });
+            delete this.router.routes['/storefront'];
+
+            this.router.rejectNextTransition = true;
+            service.focusTab(iam.id);
+            service.focusTab(store.id);
+            await settled();
+
+            assert.strictEqual(service.switchingToId, store.id, 'still on its way to the newer tab');
+        });
+
+        test('a parked page whose transition fails, or throws, does not reopen', async function (assert) {
+            const service = await this.boot();
+            service.parkPanel({ id: 'sheet:o1', title: 'o1', url: '/fleet-ops/operations/orders/o1' });
+            this.router.rejectNextTransition = true;
+            const descriptor = await service.unparkPanel('sheet:o1');
+            assert.strictEqual(descriptor.id, 'sheet:o1', 'a rejected transition is the router’s to report');
+
+            service.parkPanel({ id: 'sheet:o2', title: 'o2', url: '/fleet-ops/operations/orders/o2' });
+            this.router.failNextTransition = true;
+            assert.strictEqual(await service.unparkPanel('sheet:o2'), null, 'a thrown one reopens nothing');
         });
     });
 

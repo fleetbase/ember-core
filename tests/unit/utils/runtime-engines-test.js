@@ -744,6 +744,20 @@ module('Unit | Utility | runtime-engines', function (hooks) {
             assert.strictEqual(window.require(LIBRARY).default, 'library');
         });
 
+        test('two loads at once define it once', async function (assert) {
+            await Promise.all([loadHostModule(LIBRARY), loadHostModule(LIBRARY)]);
+
+            assert.strictEqual(window.require(LIBRARY).default, 'library');
+            assert.strictEqual(this.asked, 1, 'downloaded once');
+        });
+
+        test('an alias is followed to the module it stands for', function (assert) {
+            window.define('@acme/widgets-engine/helper', ['exports', LIBRARY], () => {});
+            window.define('@acme/widgets-engine/alias', window.define.alias('@acme/widgets-engine/helper'));
+
+            assert.deepEqual(findOnUseImports('@acme/widgets-engine/alias'), [LIBRARY]);
+        });
+
         test('what a module needs is found through what it imports', function (assert) {
             window.define('@acme/widgets-engine/helper', ['exports', LIBRARY], () => {});
             window.define('@acme/widgets-engine/extension', ['exports', './helper', '@acme/nothing'], () => {});
