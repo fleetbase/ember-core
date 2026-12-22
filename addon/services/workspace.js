@@ -449,7 +449,7 @@ export function readWorkspaceList(response) {
  * record, so it fills the area like any page.
  */
 function isRecordLocation(location) {
-    return location.models.length > 0 && !String(location.route ?? '').endsWith('.virtual');
+    return location.models.length > 0 && !location.route.endsWith('.virtual');
 }
 
 export default class WorkspaceService extends Service.extend(Evented) {
@@ -536,10 +536,9 @@ export default class WorkspaceService extends Service.extend(Evented) {
             this.#listening = true;
         }
 
-        if (typeof window !== 'undefined') {
-            window.addEventListener('pagehide', this.#onPageHide);
-            document.addEventListener('visibilitychange', this.#onVisibilityChange);
-        }
+        // Absent outside a browser.
+        globalThis.window?.addEventListener('pagehide', this.#onPageHide);
+        globalThis.document?.addEventListener('visibilitychange', this.#onVisibilityChange);
     }
 
     willDestroy() {
@@ -547,10 +546,8 @@ export default class WorkspaceService extends Service.extend(Evented) {
         super.willDestroy(...arguments);
         cancel(this.#syncTimer);
 
-        if (typeof window !== 'undefined') {
-            window.removeEventListener('pagehide', this.#onPageHide);
-            document.removeEventListener('visibilitychange', this.#onVisibilityChange);
-        }
+        globalThis.window?.removeEventListener('pagehide', this.#onPageHide);
+        globalThis.document?.removeEventListener('visibilitychange', this.#onVisibilityChange);
 
         if (this.#listening) {
             this.router.off('routeWillChange', this, this.#onRouteWillChange);
@@ -709,7 +706,7 @@ export default class WorkspaceService extends Service.extend(Evented) {
             return false;
         }
         const query = location.query ?? {};
-        return Object.entries(this.#home.query ?? {}).every(([key, value]) => query[key] === undefined || query[key] === null || query[key] === '' || String(query[key]) === String(value));
+        return Object.entries(this.#home.query).every(([key, value]) => query[key] === undefined || query[key] === null || query[key] === '' || String(query[key]) === String(value));
     }
 
     getTab(id) {
@@ -1085,7 +1082,7 @@ export default class WorkspaceService extends Service.extend(Evented) {
         const url = tab.url;
         const list = this.#listTabOf(
             this.tabs.filter((open) => open !== tab && !open.window.record),
-            { route: tab.route, models: tab.models ?? [] }
+            { route: tab.route, models: tab.models }
         );
         this.closeTab(id);
         if (list) {
@@ -1609,41 +1606,36 @@ export default class WorkspaceService extends Service.extend(Evented) {
         }
 
         const tabs = except ? ws.tabs.filter((open) => open !== except) : ws.tabs;
-        let tab = tabs.find((open) => open.url === location.url);
-        if (tab) {
-            return this.#adoptTab(ws, tab, () => {});
+        const existing = tabs.find((candidate) => candidate.url === location.url);
+        if (existing) {
+            return this.#adoptTab(ws, existing, () => {});
         }
 
+        const poppedOut = tabs.find((candidate) => candidate.split?.url === location.url && candidate.url);
+        if (poppedOut) {
+            return this.#adoptTab(ws, poppedOut, () => this.router.transitionTo(poppedOut.url));
+        }
+
+        const list = this.#listTabOf(tabs, location);
+        if (list) {
+            return this.#adoptTab(ws, list, () => Object.assign(list, location, this.#moduleFor(location.route, list)));
+        }
+
+        // Read before the window is added, which would otherwise be its own list.
+        const isRecord = isRecordLocation(location);
+        const zone = isRecord ? this.#lastZoneOf(location) : null;
+        const tab = this.#addTab(ws, location);
         if (!tab) {
-            const poppedOut = tabs.find((open) => open.split?.url === location.url && open.url);
-            if (poppedOut) {
-                return this.#adoptTab(ws, poppedOut, () => this.router.transitionTo(poppedOut.url));
-            }
-
-            const list = this.#listTabOf(tabs, location);
-            if (list) {
-                return this.#adoptTab(ws, list, () => Object.assign(list, location, this.#moduleFor(location.route, list)));
-            }
+            return null;
         }
 
-        if (!tab) {
-            // Read before the window is added, which would otherwise be its own list.
-            const isRecord = isRecordLocation(location);
-            const zone = isRecord ? this.#lastZoneOf(location) : null;
-            tab = this.#addTab(ws, location);
-            if (!tab) {
-                return null;
-            }
-
-            if (isRecord) {
-                tab.window = normalizeWindow({ zone: zone === undefined ? 'left-half' : zone });
-            }
+        if (isRecord) {
+            tab.window = normalizeWindow({ zone: zone === undefined ? 'left-half' : zone });
         }
 
-        if (ws.activeTabId !== tab.id) {
-            ws.activeTabId = tab.id;
-            this.#activatePending = true;
-        }
+        // A new tab is never the active one yet.
+        ws.activeTabId = tab.id;
+        this.#activatePending = true;
 
         this.#needsAdopt = false;
         this.#arrive(tab);
@@ -1701,7 +1693,7 @@ export default class WorkspaceService extends Service.extend(Evented) {
      * its zone, null when it filled the area, undefined when there is none.
      */
     #lastZoneOf(location) {
-        const tabs = this.workspaces.flatMap((workspace) => workspace.tabs ?? []);
+        const tabs = this.workspaces.flatMap((workspace) => workspace.tabs);
         const list = this.#listTabOf(tabs, location);
         return list ? (list.window?.zone ?? null) : undefined;
     }
@@ -2167,12 +2159,10 @@ export default class WorkspaceService extends Service.extend(Evented) {
     }
 
     #persistCache() {
+        // Always set: the timer is scheduled with it, and flushCache only calls this when it is.
         const key = this.#cacheKey;
         this.#cacheKey = null;
         this.#cacheTimer = null;
-        if (!key) {
-            return;
-        }
 
         try {
             window.localStorage.setItem(

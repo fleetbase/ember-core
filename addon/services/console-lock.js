@@ -188,7 +188,7 @@ export default class ConsoleLockService extends Service {
     }
 
     /** The first lock that keeps a page shut, or null. */
-    #refusing(route, models = []) {
+    #refusing(route, models) {
         if (typeof route !== 'string' || !this.isLocked || OPEN_ROUTES.some((open) => isWithin(route, open)) || route === 'loading' || route === 'error') {
             return null;
         }

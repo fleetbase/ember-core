@@ -313,7 +313,7 @@ export function findOnUseImports(name) {
         }
 
         // `define.alias` modules name the module they stand for as their callback.
-        const deps = module.isAlias ? [module.id] : (module.deps ?? []);
+        const deps = module.isAlias ? [module.id] : module.deps;
         deps.forEach((dep) => visit(dep.startsWith('.') ? new URL(dep, `http://host/${module.id}`).pathname.slice(1) : dep));
     };
     visit(name);
@@ -664,7 +664,7 @@ export function registerRuntimeEngines(appInstance) {
     const bundles = {};
 
     for (const engine of engines) {
-        const onUse = (engine.onUseModules ?? []).map((name) => ({ uri: name, type: HOST_MODULE }));
+        const onUse = engine.onUseModules.map((name) => ({ uri: name, type: HOST_MODULE }));
         bundles[engine.name] = onUse.length > 0 ? { ...engine.bundle, assets: [...onUse, ...engine.bundle.assets] } : engine.bundle;
     }
 
