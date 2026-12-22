@@ -411,6 +411,41 @@ module('Unit | Service | socket (authentication)', function (hooks) {
         assert.deepEqual(this.client.authenticated, ['token-2']);
     });
 
+    test('an organization switch discards a pending refresh even if it finishes last', async function (assert) {
+        const old = deferred();
+        this.fetch.responder = () => old.promise;
+        const refresh = this.service.refreshToken();
+
+        this.fetch.responder = () => Promise.resolve({ token: 'new-org', expires_in: 900 });
+        const switched = this.service.handleOrganizationSwitch();
+        assert.strictEqual(this.fetch.calls.length, 2, 'the new organization has its own request');
+        // Settle the old request even on a regression so the test cannot hang.
+        old.resolve({ token: 'old-org', expires_in: 900 });
+
+        assert.true(await switched);
+        assert.strictEqual(await refresh, null);
+        assert.deepEqual(this.client.authenticated, ['new-org']);
+        assert.strictEqual(this.service.tokenState.token, 'new-org');
+    });
+
+    test('the previous request cannot clear a new organization’s pending handshake', async function (assert) {
+        const old = deferred();
+        const fresh = deferred();
+        this.fetch.responder = (call) => (call === 1 ? old.promise : fresh.promise);
+        const previous = this.authEngine.loadToken();
+        this.client.state = this.client.CLOSED;
+        await this.service.handleOrganizationSwitch();
+        const next = this.authEngine.loadToken();
+
+        old.resolve({ token: 'old-org', expires_in: 900 });
+        assert.strictEqual(await previous, null);
+        const shared = this.authEngine.loadToken();
+        fresh.resolve({ token: 'new-org', expires_in: 900 });
+
+        assert.deepEqual(await Promise.all([next, shared]), ['new-org', 'new-org']);
+        assert.strictEqual(this.fetch.calls.length, 2);
+    });
+
     test('logout clears the token, timers and retries and disconnects', async function (assert) {
         await this.authEngine.loadToken();
         this.service.pendingChannels.add('order.1');
