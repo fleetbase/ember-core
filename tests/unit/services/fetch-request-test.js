@@ -373,6 +373,15 @@ module('Unit | Service | fetch (request shaping)', function (hooks) {
         });
     });
 
+    module('responses with nothing to store', function () {
+        test('an empty response is cached as nothing', async function (assert) {
+            this.requestResponse = undefined;
+
+            assert.strictEqual(await this.service.cachedGet('orders'), undefined);
+            assert.strictEqual(this.requests.length, 1);
+        });
+    });
+
     module('cache keys', function () {
         test('a key names the user, organization, path and sorted query', function (assert) {
             this.owner.lookup('service:session').data = { authenticated: { user: 'user-1' } };
@@ -450,6 +459,20 @@ module('Unit | Service | fetch (request shaping)', function (hooks) {
             this.service.flushRequestCache('orders');
 
             assert.strictEqual(this.service.localCache.get('request:user-9:company-9:orders'), undefined);
+        });
+
+        test('a cache another tab emptied holds nothing to prune or flush', function (assert) {
+            const localCache = this.service.localCache;
+            localCache.set('content', null);
+
+            try {
+                this.owner.register('service:another-fetch', this.owner.factoryFor('service:fetch').class);
+                const another = this.owner.lookup('service:another-fetch');
+                another.flushRequestCache('orders');
+                assert.strictEqual(localCache.get('content'), null, 'nothing was written');
+            } finally {
+                localCache.reset();
+            }
         });
 
         test('flushing also clears an old path-only entry', function (assert) {

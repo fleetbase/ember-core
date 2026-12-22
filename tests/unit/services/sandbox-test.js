@@ -121,6 +121,10 @@ module('Unit | Service | sandbox', function (hooks) {
             assert.true(this.service.isEnabled);
         });
 
+        test('before any switch there is no missing-key notice', function (assert) {
+            assert.false(this.service.hasNoTestKey);
+        });
+
         test('testKey reads the option, null when unset', function (assert) {
             assert.strictEqual(this.service.testKey, null);
 
