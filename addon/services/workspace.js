@@ -444,9 +444,9 @@ export function readWorkspaceList(response) {
 
 /**
  * Whether a location shows a record (its route takes a model): a record opened
- * in a tab of its own gets a window beside its list. A `virtual` route's model
- * is the slug of a registered page (`/admin/platform?view=messaging`), not a
- * record, so it fills the area like any page.
+ * in a tab of its own opens where its list was last snapped. A `virtual`
+ * route's model is the slug of a registered page
+ * (`/admin/platform?view=messaging`), not a record, so it always fills the area.
  */
 function isRecordLocation(location) {
     return location.models.length > 0 && !location.route.endsWith('.virtual');
@@ -1585,7 +1585,8 @@ export default class WorkspaceService extends Service.extend(Evented) {
      * window for it: a window that has it popped out beside its list is
      * focused, its own window back on the list (7); else the window on its
      * list is restored and shows it over the list (2); else a new window opens
-     * where that list's window was last snapped, or on the left half (3).
+     * where that list's window was last snapped, or fills the area like any
+     * page, the record over its full-width list (3).
      */
     #adoptCurrentRoute({ except = null, home = null } = {}) {
         // Restored while locked: the page is taken in once the console is open again.
@@ -1622,15 +1623,14 @@ export default class WorkspaceService extends Service.extend(Evented) {
         }
 
         // Read before the window is added, which would otherwise be its own list.
-        const isRecord = isRecordLocation(location);
-        const zone = isRecord ? this.#lastZoneOf(location) : null;
+        const zone = isRecordLocation(location) ? this.#lastZoneOf(location) : null;
         const tab = this.#addTab(ws, location);
         if (!tab) {
             return null;
         }
 
-        if (isRecord) {
-            tab.window = normalizeWindow({ zone: zone === undefined ? 'left-half' : zone });
+        if (zone) {
+            tab.window = normalizeWindow({ zone });
         }
 
         // A new tab is never the active one yet.
@@ -1690,12 +1690,12 @@ export default class WorkspaceService extends Service.extend(Evented) {
 
     /**
      * Where a window on this record's list was last snapped, in any workspace:
-     * its zone, null when it filled the area, undefined when there is none.
+     * its zone, or null when it filled the area or there is none.
      */
     #lastZoneOf(location) {
         const tabs = this.workspaces.flatMap((workspace) => workspace.tabs);
         const list = this.#listTabOf(tabs, location);
-        return list ? (list.window?.zone ?? null) : undefined;
+        return list?.window.zone ?? null;
     }
 
     #locate(routeOrUrl, models, query) {
