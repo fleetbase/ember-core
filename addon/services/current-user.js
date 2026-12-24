@@ -356,10 +356,8 @@ export default class CurrentUserService extends Service.extend(Evented) {
             id: snapshot.uuid,
             company_name: user.get('company_name'),
             role_name: user.get('role_name'),
-            role: {
-                ...role.serialize({ includeId: true }),
-                id: role.get('id'),
-            },
+            // A member can have no role in the organization; that is no reason to refuse the session.
+            role: role ? { ...role.serialize({ includeId: true }), id: role.get('id') } : null,
         };
     }
 

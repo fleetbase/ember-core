@@ -1,15 +1,14 @@
-> v0.5.1 ~ "Records opened from a link fill the window"
+> v0.5.2 ~ "Sign in without a role"
 
 ---
 ## Fixed
 
-- A record opened from its link, with no window on its list, now fills the window: its sheet opens over the full-width list, as it does after clicking a row. It used to open in a half-width window with the other half of the screen empty.
-- A list you have snapped or resized keeps its place: its records still open there.
+- A user with no role in their organization can sign in again. The console accepted their password and two-factor code, then signed them straight back out: it could not load a user whose role was empty.
 
 ---
 ## Upgrading
 
-- Nothing to change. Windows already saved in a workspace keep the size they have.
+- Nothing to change. `currentUser.role` is null for a user with no role; it was never set for one before, as they could not sign in.
 
 ---
 ## Need help?
