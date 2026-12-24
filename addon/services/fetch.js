@@ -800,6 +800,10 @@ export default class FetchService extends Service {
         return new Promise((resolve, reject) => {
             return fetch(`${baseUrl ? baseUrl + '/' : ''}${path}${params}`, fetchOptions)
                 .then((response) => {
+                    if (!response.ok) {
+                        throw withResponseStatus(new Error(`Download failed (HTTP ${response.status})`), response.status);
+                    }
+
                     options.fileName = this.getFilenameFromResponse(response, options.fileName);
                     options.mimeType = this.getMimeTypeFromResponse(response, options.mimeType);
 
