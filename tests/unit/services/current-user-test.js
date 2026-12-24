@@ -262,6 +262,28 @@ module('Unit | Service | current-user', function (hooks) {
         });
     });
 
+    module('getUserSnapshot', function () {
+        const userWith = (role) => ({
+            get: (key) => ({ role, company_name: 'Acme', role_name: role ? 'Admin' : null })[key],
+            serialize: () => ({ uuid: 'user-1', name: 'Ron' }),
+        });
+
+        test('it carries the role with its id', async function (assert) {
+            const snapshot = await this.service.getUserSnapshot(userWith({ get: () => 'role-1', serialize: () => ({ name: 'Admin' }) }));
+
+            assert.strictEqual(snapshot.id, 'user-1');
+            assert.deepEqual(snapshot.role, { name: 'Admin', id: 'role-1' });
+        });
+
+        test('a user with no role in the organization still has a snapshot', async function (assert) {
+            const snapshot = await this.service.getUserSnapshot(userWith(null));
+
+            assert.strictEqual(snapshot.id, 'user-1');
+            assert.strictEqual(snapshot.company_name, 'Acme');
+            assert.strictEqual(snapshot.role, null);
+        });
+    });
+
     module('defaults', function () {
         test('the service starts anonymous', function (assert) {
             assert.deepEqual(this.service.user, { id: 'anon' });

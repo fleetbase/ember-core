@@ -628,13 +628,13 @@ module('Unit | Service | workspace', function (hooks) {
                 assert.deepEqual(service.activeTab.window, { zone: 'top-left', minimized: false });
             });
 
-            test('else a new window on the left half', async function (assert) {
+            test('else a new window filling the area, the record over its full-width list', async function (assert) {
                 this.fetch.getResponse = [serverWorkspace('w1', 'Main', [tabJSON('a', '/iam', { route: 'console.iam.index' })], { is_default: true, is_active: true })];
                 const service = await this.boot();
 
                 assert.strictEqual(service.tabs.length, 2);
                 assert.strictEqual(service.activeTab.url, '/fleet-ops/management/drivers/d1');
-                assert.deepEqual(service.activeTab.window, { zone: 'left-half', minimized: false });
+                assert.deepEqual(service.activeTab.window, { zone: null, minimized: false });
             });
 
             test('a registered page on a virtual route is not a record: it fills the area', async function (assert) {
@@ -2586,7 +2586,7 @@ module('Unit | Service | workspace', function (hooks) {
 
             assert.strictEqual(service.tabs.length, 3, 'neither tab is its list');
             assert.strictEqual(service.activeTab.url, '/fleet-ops/management/drivers/d1');
-            assert.deepEqual(service.activeTab.window, { zone: 'left-half', minimized: false });
+            assert.deepEqual(service.activeTab.window, { zone: null, minimized: false });
         });
 
         test('a store without query is left alone', async function (assert) {

@@ -141,7 +141,22 @@ export default class OrderDetailsRoute extends Route {
 }
 ```
 
-Crumbs are `{ label, route?, models?, query?, menu?, split? }`. `contextBar.clear()` drops both.
+Crumbs are `{ label, route?, models?, query?, menu?, split?, tabTitle? }` (a string becomes `{ label }`; `tabTitle`
+names the taskbar tab differently from the crumb). `setCrumbs(null)` goes back to the defaults and `contextBar.clear()`
+drops both. Default crumbs label each route with its menu item's title, else its humanized last segment; a `.details`
+or `.edit` route uses its record's `name`, `display_name`, `title`, `public_id` or `internal_id`, and a `.new` route
+reads "New" plus the singular of its list's label. Read `crumbs`, `chips`, `hasCustomCrumbs` and `defaultCrumbs`.
+
+An engine whose pages all belong to something the user picked (Storefront's active store) adds a crumb after its own
+on every page beneath a route. The provider is read whenever the crumbs are, returns a crumb (a `menu` makes it a
+switcher) or `null`, and the returned function removes it:
+
+```js
+const unregister = this.contextBar.registerScope('console.storefront', () => {
+    const store = this.storefront.activeStore;
+    return store ? { label: store.name, menu: storeSwitcherItems } : null;
+});
+```
 
 **Search providers.** Add results to the command palette (⌘K). `search(query)` returns, or resolves to, an array of
 `{ id, title, subtitle?, group?, route?, models?, action? }`; results without a `group` are grouped under the provider's
@@ -205,6 +220,91 @@ export default class OrdersIndexRoute extends Route {
 ```
 
 Layer objects are opaque to the service; the backdrop component decides what they mean for the map provider in use.
+
+### Canvas shell: workspace
+
+The `workspace` service is the taskbar: named workspaces (up to 24) of tabs (up to 12 each), each tab with its window.
+The active tab follows the router, and tabs are saved to the server (`int/v1/workspaces`) with a local copy, so
+extensions never save them.
+
+```js
+// A tab at a route or a URL; a tab already at that URL is focused instead. Returns the tab, or null when every tab is pinned.
+this.workspace.openTab('console.acme.items', { title: 'Items' });
+this.workspace.openTab('console.acme.items.index.details', { models: [item.public_id], background: true });
+
+// A record in a window of its own, snapped to a zone; the tab being left goes back to `leaveAt`.
+this.workspace.openRecordWindow(`/acme/items/${item.public_id}`, { title: item.name, leaveAt: '/acme/items', zone: 'right-third' });
+
+// A second page beside the active tab's own.
+this.workspace.openSplit('/acme/reports', { title: 'Reports' });
+```
+
+- Tabs: `closeTab(id)`, `focusTab(id)`, `moveTab(id, toIndex)`, `pinTab(id, pinned)`, `updateTab(id, changes)`,
+  `focusNext()`, `focusPrev()`. Windows: `minimizeTab(id)`, `restoreTab(id)`, `snapTab(id, zone)` (zones in
+  `WINDOW_ZONES`), `dockRecordWindow(id)`. Splits: `closeSplit()`, `updateSplit(changes)`, `swapSplit()`,
+  `openSplitAsTab()`. Workspaces: `switchWorkspace(id)`, `createWorkspace(name)`, `renameWorkspace(id, name)`,
+  `deleteWorkspace(id)`.
+- `registerHome(route, { title, within, query })` sets the pinned home tab every workspace keeps. One home is kept and
+  the last registration wins: only the module that owns the landing page (Fleet-Ops) calls it.
+- `registerSplitUrl((url) => otherUrl | undefined)` rewrites a page that can't be shown in a split pane (a map page)
+  and returns a function that removes the rewrite.
+- `registerPanelRestorer(type, (descriptor) => definition)` rebuilds a parked context panel after a reload.
+- It is `Evented`: `tab.opened`, `tab.closed`, `tab.evicted`, `tab.limit`, `workspace.switched`, `panel.parked`,
+  `panel.unparked`, `split.opened`, `split.closed`, `window.minimized`, `window.restored`, `window.snapped`, `sync.failed`.
+
+### Canvas shell: console lock and sandbox
+
+`console-lock` keeps the console to a few pages, for example while a subscription has ended. Every router obeys it,
+and the shell greys out what would be refused. It is what the interface shows, not what protects the data: the API
+must refuse the requests too.
+
+```js
+this.consoleLock.lock('subscription', {
+    routes: ['console.settings', 'console.account'], // open, with everything beneath them
+    landing: { route: 'console.virtual', models: ['org-suspended'] }, // where a refused page goes
+    reason: 'Your subscription has ended',
+});
+this.consoleLock.isLocked; // also `reason` and `allows(route, models)`
+this.consoleLock.unlock('subscription');
+```
+
+`sandbox` is the one place test mode is switched. `toggle` is an ember-concurrency task (`perform()` flips it,
+`perform(true)` turns it on) that sets the user option, drops the other environment's records, picks a test key and
+refreshes the routes. While it is on, requests send `Access-Console-Sandbox` and the key in
+`Access-Console-Sandbox-Key`. Read `isEnabled` and `testKey`.
+
+### Canvas shell: menus
+
+The dock reads more from the menu registrations:
+
+- **Header item shortcuts** are the module's pages in the dock's menu and the command palette. A shortcut inherits the
+  item's `permission`, `color` and `group`; `activeWhen(shortcut)` decides when it is the active page (for pages that
+  share a route) and `queryParams` are added to its link.
+- **Menu panels in the engine's registry** group a module's pages in the dock's menu. There is no `MenuService` method
+  for them yet; engines register them on the registry directly:
+
+  ```js
+  universe.getService('registry').register('engine:acme', 'menu-panel', 'operations', {
+      title: 'Operations',
+      slug: 'operations',
+      icon: 'route',
+      open: true,
+      priority: 0,
+      _isMenuPanel: true,
+      items: [{ id: 'acme-jobs', title: 'Jobs', icon: 'list', route: 'console.acme.jobs', priority: 0, section: 'operations', _isPanelItem: true }],
+  });
+  ```
+
+- **`registerAdminMenuPanel(panelOrTitle, items, { slug, icon, priority, description, group })`** merges into a panel
+  that already has the slug: the first registration keeps its title and icon, an item with the same `view` replaces
+  the earlier one, and the first registration that gives a `priority` sets it. Items live at
+  `/admin/<panel slug>?view=<item slug>`; `description`, `keywords` and `settings` on an item feed the admin search.
+- **`registerOrganizationMenuItem(title, options)`** and **`registerUserMenuItem(title, options)`** add pages to the
+  organization and account menus (on `console.virtual`, sections `settings` and `account`), and
+  **`registerSettingsMenuItem(title, options)`** to the console settings (`console.settings.virtual`).
+
+The [window UI developer docs](https://fleetbase.io/docs/extension-development/window-ui) cover these with the
+`@fleetbase/ember-ui` components they drive.
 
 ### Using the services
 
@@ -286,6 +386,10 @@ export default class OrdersController extends Controller {
 | `custom-fields-registry` | Custom fields attached to any model |
 | `dock` | The canvas shell's dock: order, hidden and locked items, per-role defaults |
 | `context-bar` | The canvas shell's breadcrumbs and status chips |
+| `workspace` | The canvas shell's taskbar: workspaces, tabs, windows, splits and parked panels |
+| `backdrop` | The canvas shell's shared map: the active backdrop and each owner's layers |
+| `console-lock` | Holding the console to a few pages |
+| `sandbox` | Switching test mode |
 
 </details>
 
